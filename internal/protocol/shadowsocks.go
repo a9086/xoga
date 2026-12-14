@@ -150,23 +150,65 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	var subkey [32]byte
 	var zeroNonce [12]byte
 	var plainLen [2]byte
+	var tested [256]uint64
+	markTested := func(uIdx int) {
+		if uIdx >= 0 && uIdx < 256*64 {
+			tested[uIdx>>6] |= uint64(1) << (uint(uIdx) & 63)
+		}
+	}
+	wasTested := func(uIdx int) bool {
+		if uIdx >= 0 && uIdx < 256*64 {
+			return (tested[uIdx>>6] & (uint64(1) << (uint(uIdx) & 63))) != 0
+		}
+		return false
+	}
+	tryUser := func(uIdx int) bool {
+		u := &idx.SSUsers[uIdx]
+		deriveSSSubkey(cs, u.MasterKey, salt[:cs.saltSize], subkey[:cs.keySize])
+		aead, err := cs.makeAEAD(subkey[:cs.keySize])
+		if err != nil {
+			return false
+		}
+		if _, err := aead.Open(plainLen[:0], zeroNonce[:], firstLenEnc[:], nil); err != nil {
+			return false
+		}
+		matchedUser = u.User
+		matchedKey = u.MasterKey
+		decAead = aead
+		firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]))
+		return true
+	}
 
 	clientIP := relay.ExtractClientIP(conn.RemoteAddr())
 	if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
-		u := &idx.SSUsers[hintIdx]
-		deriveSSSubkey(cs, u.MasterKey, salt[:cs.saltSize], subkey[:cs.keySize])
-		if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
-			if _, err := aead.Open(plainLen[:0], zeroNonce[:], firstLenEnc[:], nil); err == nil {
-				matchedUser = u.User
-				matchedKey = u.MasterKey
-				decAead = aead
-				firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]))
+		markTested(hintIdx)
+		tryUser(hintIdx)
+	}
+
+	// L1-cached active hot-user ring: crucial when multiple users arrive through a shared exit/relay IP.
+	if matchedUser == nil {
+		for slot := 0; slot < hotRingSize; slot++ {
+			enc := int(s.hotRing.slots[slot].Load())
+			if enc == 0 {
+				break
+			}
+			uIdx := enc - 1
+			if uIdx < 0 || uIdx >= len(idx.SSUsers) || wasTested(uIdx) {
+				continue
+			}
+			markTested(uIdx)
+			if tryUser(uIdx) {
+				s.ipHints.Store(clientIP, uIdx)
+				break
 			}
 		}
 	}
 
 	if matchedUser == nil {
 		i := parallelFind(len(idx.SSUsers), s.ssSearchWorkers(), func(i int) bool {
+			if wasTested(i) {
+				return false
+			}
 			var sk [32]byte
 			var pl [2]byte
 			var zn [12]byte
@@ -178,18 +220,9 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 			_, err = aead.Open(pl[:0], zn[:], firstLenEnc[:], nil)
 			return err == nil
 		})
-		if i >= 0 {
-			u := &idx.SSUsers[i]
-			deriveSSSubkey(cs, u.MasterKey, salt[:cs.saltSize], subkey[:cs.keySize])
-			if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
-				if _, err := aead.Open(plainLen[:0], zeroNonce[:], firstLenEnc[:], nil); err == nil {
-					matchedUser = u.User
-					matchedKey = u.MasterKey
-					decAead = aead
-					firstChunkLen = int(binary.BigEndian.Uint16(plainLen[:]))
-					s.ipHints.Store(clientIP, i)
-				}
-			}
+		if i >= 0 && tryUser(i) {
+			s.ipHints.Store(clientIP, i)
+			s.hotRing.Promote(i)
 		}
 	}
 	// AEAD spec: payload length is at most 0x3FFF; the top two bits must be zero (reject, don't mask).
@@ -313,27 +346,75 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 		}
 	} else {
 		var subkey [32]byte
-		i := parallelFind(len(idx.SSUsers), s.ssSearchWorkers(), func(i int) bool {
-			var sk [32]byte
-			var fp [11]byte
-			var zn [12]byte
-			deriveSSSubkey(cs, idx.SSUsers[i].MasterKey, reqSalt[:cs.saltSize], sk[:cs.keySize])
-			aead, err := cs.makeAEAD(sk[:cs.keySize])
+		var tested [256]uint64
+		markTested := func(uIdx int) {
+			if uIdx >= 0 && uIdx < 256*64 {
+				tested[uIdx>>6] |= uint64(1) << (uint(uIdx) & 63)
+			}
+		}
+		wasTested := func(uIdx int) bool {
+			if uIdx >= 0 && uIdx < 256*64 {
+				return (tested[uIdx>>6] & (uint64(1) << (uint(uIdx) & 63))) != 0
+			}
+			return false
+		}
+		tryUser := func(uIdx int) bool {
+			u := &idx.SSUsers[uIdx]
+			deriveSSSubkey(cs, u.MasterKey, reqSalt[:cs.saltSize], subkey[:cs.keySize])
+			aead, err := cs.makeAEAD(subkey[:cs.keySize])
 			if err != nil {
 				return false
 			}
-			_, err = aead.Open(fp[:0], zn[:], fixedEnc[:], nil)
-			return err == nil
-		})
-		if i >= 0 {
-			u := &idx.SSUsers[i]
-			deriveSSSubkey(cs, u.MasterKey, reqSalt[:cs.saltSize], subkey[:cs.keySize])
-			if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
-				if _, err := aead.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err == nil {
-					matchedUser = u.User
-					sessionKey = u.MasterKey
-					decAEAD = aead
+			if _, err := aead.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err != nil {
+				return false
+			}
+			matchedUser = u.User
+			sessionKey = u.MasterKey
+			decAEAD = aead
+			return true
+		}
+
+		clientIP := relay.ExtractClientIP(conn.RemoteAddr())
+		if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
+			markTested(hintIdx)
+			tryUser(hintIdx)
+		}
+		if matchedUser == nil {
+			for slot := 0; slot < hotRingSize; slot++ {
+				enc := int(s.hotRing.slots[slot].Load())
+				if enc == 0 {
+					break
 				}
+				uIdx := enc - 1
+				if uIdx < 0 || uIdx >= len(idx.SSUsers) || wasTested(uIdx) {
+					continue
+				}
+				markTested(uIdx)
+				if tryUser(uIdx) {
+					s.ipHints.Store(clientIP, uIdx)
+					break
+				}
+			}
+		}
+		if matchedUser == nil {
+			i := parallelFind(len(idx.SSUsers), s.ssSearchWorkers(), func(i int) bool {
+				if wasTested(i) {
+					return false
+				}
+				var sk [32]byte
+				var fp [11]byte
+				var zn [12]byte
+				deriveSSSubkey(cs, idx.SSUsers[i].MasterKey, reqSalt[:cs.saltSize], sk[:cs.keySize])
+				aead, err := cs.makeAEAD(sk[:cs.keySize])
+				if err != nil {
+					return false
+				}
+				_, err = aead.Open(fp[:0], zn[:], fixedEnc[:], nil)
+				return err == nil
+			})
+			if i >= 0 && tryUser(i) {
+				s.ipHints.Store(clientIP, i)
+				s.hotRing.Promote(i)
 			}
 		}
 		if matchedUser == nil {
@@ -433,9 +514,14 @@ type ssAEADStreamConn struct {
 	pendingBodySize int
 	pendingBodyRead int
 
-	writeMu    sync.Mutex
-	writeAEAD  cipher.AEAD
-	writeNonce [12]byte
+	writeMu     sync.Mutex
+	writeAEAD   cipher.AEAD
+	writeNonce  [12]byte
+	writeBroken bool
+}
+
+func (c *ssAEADStreamConn) CanHalfCloseWrite() bool {
+	return false
 }
 
 func (c *ssAEADStreamConn) releasePendingBuf() {
@@ -462,6 +548,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 	if len(c.leftover) > 0 {
 		n := copy(p, c.leftover)
 		c.leftover = c.leftover[n:]
+		if len(c.leftover) == 0 {
+			c.leftover = nil
+		}
 		return n, nil
 	}
 
@@ -471,6 +560,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 		for c.lenHdrRead < 18 {
 			n, err := c.Conn.Read(c.lenHdrBuf[c.lenHdrRead:18])
 			c.lenHdrRead += n
+			if c.lenHdrRead >= 18 {
+				break
+			}
 			if err != nil {
 				return 0, err
 			}
@@ -500,6 +592,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 	for c.pendingBodyRead < c.pendingBodySize {
 		n, err := c.Conn.Read(enc[c.pendingBodyRead:c.pendingBodySize])
 		c.pendingBodyRead += n
+		if c.pendingBodyRead >= c.pendingBodySize {
+			break
+		}
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
@@ -539,6 +634,10 @@ func (c *ssAEADStreamConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	if c.writeBroken {
+		return 0, errors.New("shadowsocks: write stream desynchronized after partial write")
+	}
+
 	maxChunk := 0x3FFF
 	if c.is2022 {
 		maxChunk = 0xFFFF
@@ -552,14 +651,18 @@ func (c *ssAEADStreamConn) Write(p []byte) (int, error) {
 		}
 		p = p[len(chunk):]
 
-		if c.writeAEAD == nil {
-			var srvSalt [32]byte
-			if _, err := rand.Read(srvSalt[:c.cs.saltSize]); err != nil {
+		aead := c.writeAEAD
+		var srvSalt [32]byte
+		saltLen := 0
+		if aead == nil {
+			saltLen = c.cs.saltSize
+			if _, err := rand.Read(srvSalt[:saltLen]); err != nil {
 				return totalWritten, err
 			}
 			var subkey [32]byte
-			deriveSSSubkey(c.cs, c.masterKey, srvSalt[:c.cs.saltSize], subkey[:c.cs.keySize])
-			aead, err := c.cs.makeAEAD(subkey[:c.cs.keySize])
+			deriveSSSubkey(c.cs, c.masterKey, srvSalt[:saltLen], subkey[:c.cs.keySize])
+			var err error
+			aead, err = c.cs.makeAEAD(subkey[:c.cs.keySize])
 			if err != nil {
 				return totalWritten, err
 			}
@@ -572,39 +675,64 @@ func (c *ssAEADStreamConn) Write(p []byte) (int, error) {
 				binary.BigEndian.PutUint16(hdrPlain[9+len(c.reqSalt):], uint16(len(chunk)))
 
 				var initNonce [12]byte
-				out := make([]byte, 0, c.cs.saltSize+len(hdrPlain)+16+len(chunk)+16)
-				out = append(out, srvSalt[:c.cs.saltSize]...)
+				out := make([]byte, 0, saltLen+len(hdrPlain)+16+len(chunk)+16)
+				out = append(out, srvSalt[:saltLen]...)
 				out = aead.Seal(out, initNonce[:], hdrPlain, nil)
 				incNonce(&initNonce)
 				out = aead.Seal(out, initNonce[:], chunk, nil)
 				incNonce(&initNonce)
 
-				if _, err := c.Conn.Write(out); err != nil {
+				nw, err := c.Conn.Write(out)
+				if nw == 0 && err != nil {
 					return totalWritten, err
 				}
 				c.writeAEAD = aead
 				c.writeNonce = initNonce
+				if nw < len(out) {
+					c.writeBroken = true
+					if err == nil {
+						err = io.ErrShortWrite
+					}
+					return totalWritten, err
+				}
+				if err != nil {
+					return totalWritten, err
+				}
 				totalWritten += len(chunk)
 				continue
 			}
-
-			if _, err := c.Conn.Write(srvSalt[:c.cs.saltSize]); err != nil {
-				return totalWritten, err
-			}
-			c.writeAEAD = aead
 		}
 
-		bp := bufpool.Get(2 + 16 + len(chunk) + 16)
+		// Coalesce server salt (on first write) + encrypted length + encrypted chunk into a single
+		// write syscall so relays never see a standalone 32-byte salt packet.
+		nextNonce := c.writeNonce
+		bp := bufpool.Get(saltLen + 2 + 16 + len(chunk) + 16)
 		out := (*bp)[:0]
+		if saltLen > 0 {
+			out = append(out, srvSalt[:saltLen]...)
+		}
 		var lb [2]byte
 		binary.BigEndian.PutUint16(lb[:], uint16(len(chunk)))
-		out = c.writeAEAD.Seal(out, c.writeNonce[:], lb[:], nil)
-		incNonce(&c.writeNonce)
-		out = c.writeAEAD.Seal(out, c.writeNonce[:], chunk, nil)
-		incNonce(&c.writeNonce)
+		out = aead.Seal(out, nextNonce[:], lb[:], nil)
+		incNonce(&nextNonce)
+		out = aead.Seal(out, nextNonce[:], chunk, nil)
+		incNonce(&nextNonce)
 
-		_, err := c.Conn.Write(out)
+		nw, err := c.Conn.Write(out)
 		bufpool.Put(bp)
+		if nw == 0 && err != nil {
+			// Nothing hit the wire: keep writeAEAD and writeNonce intact.
+			return totalWritten, err
+		}
+		c.writeAEAD = aead
+		c.writeNonce = nextNonce
+		if nw < len(out) {
+			c.writeBroken = true
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			return totalWritten, err
+		}
 		if err != nil {
 			return totalWritten, err
 		}
@@ -779,32 +907,65 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		var subkey [32]byte
 		plainBuf := make([]byte, len(ct))
 
+		var tested [256]uint64
+		markTested := func(uIdx int) {
+			if uIdx >= 0 && uIdx < 256*64 {
+				tested[uIdx>>6] |= uint64(1) << (uint(uIdx) & 63)
+			}
+		}
+		wasTested := func(uIdx int) bool {
+			if uIdx >= 0 && uIdx < 256*64 {
+				return (tested[uIdx>>6] & (uint64(1) << (uint(uIdx) & 63))) != 0
+			}
+			return false
+		}
+		tryUDPUser := func(uIdx int) bool {
+			u := &idx.SSUsers[uIdx]
+			deriveSSSubkey(cs, u.MasterKey, salt, subkey[:cs.keySize])
+			aead, err := cs.makeAEAD(subkey[:cs.keySize])
+			if err != nil {
+				return false
+			}
+			dec, err := aead.Open(plainBuf[:0], zeroNonce[:], ct, nil)
+			if err != nil {
+				return false
+			}
+			matchedUser = u.User
+			matchedKey = u.MasterKey
+			plain = dec
+			return true
+		}
+
 		clientIP := relay.ExtractClientIP(clientAddr)
 		if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
-			u := &idx.SSUsers[hintIdx]
-			deriveSSSubkey(cs, u.MasterKey, salt, subkey[:cs.keySize])
-			if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
-				if dec, err := aead.Open(plainBuf[:0], zeroNonce[:], ct, nil); err == nil {
-					matchedUser = u.User
-					matchedKey = u.MasterKey
-					plain = dec
+			markTested(hintIdx)
+			tryUDPUser(hintIdx)
+		}
+		if matchedUser == nil {
+			for slot := 0; slot < hotRingSize; slot++ {
+				enc := int(s.hotRing.slots[slot].Load())
+				if enc == 0 {
+					break
+				}
+				uIdx := enc - 1
+				if uIdx < 0 || uIdx >= len(idx.SSUsers) || wasTested(uIdx) {
+					continue
+				}
+				markTested(uIdx)
+				if tryUDPUser(uIdx) {
+					s.ipHints.Store(clientIP, uIdx)
+					break
 				}
 			}
 		}
-
 		if matchedUser == nil {
 			for i := range idx.SSUsers {
-				u := &idx.SSUsers[i]
-				deriveSSSubkey(cs, u.MasterKey, salt, subkey[:cs.keySize])
-				aead, err := cs.makeAEAD(subkey[:cs.keySize])
-				if err != nil {
+				if wasTested(i) {
 					continue
 				}
-				if dec, err := aead.Open(plainBuf[:0], zeroNonce[:], ct, nil); err == nil {
-					matchedUser = u.User
-					matchedKey = u.MasterKey
-					plain = dec
+				if tryUDPUser(i) {
 					s.ipHints.Store(clientIP, i)
+					s.hotRing.Promote(i)
 					break
 				}
 			}

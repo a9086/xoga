@@ -867,6 +867,10 @@ type ssClientConn struct {
 	leftover  []byte
 }
 
+func (s *ssClientConn) CanHalfCloseWrite() bool {
+	return false
+}
+
 func (s *ssClientConn) Close() error {
 	err := s.Conn.Close()
 	s.readMu.Lock()
