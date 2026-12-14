@@ -23,7 +23,7 @@ const (
 	ansiCyan   = "\033[0;36m"
 	ansiPlain  = "\033[0m"
 
-	InstallRepoURL = "https://raw.githubusercontent.com/xmg665/xoga/main/install.sh"
+	InstallRepoURL = "https://raw.githubusercontent.com/a9086/xoga/main/install.sh"
 )
 
 var (

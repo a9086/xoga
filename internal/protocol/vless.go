@@ -59,8 +59,10 @@ func (s *Server) handleVLESS(conn net.Conn) {
 	if flow != "" && flow != FlowVision && flow != FlowVisionUDP443 {
 		return
 	}
-	// Enforce configured Vision flow on TCP/Mux streams so unpadded downgrade probes are rejected
-	nodeWantsVision := s.spec.Flow == FlowVision || s.spec.Flow == FlowVisionUDP443
+	// Enforce configured Vision flow on raw TCP/Mux streams so unpadded downgrade probes are rejected.
+	// Vision (`xtls-rprx-vision`) is only valid over raw TCP; transports such as XHTTP/WS/gRPC cannot carry it.
+	nodeWantsVision := (s.spec.Network == "" || s.spec.Network == "tcp") &&
+		(s.spec.Flow == FlowVision || s.spec.Flow == FlowVisionUDP443)
 
 	var cmdByte [1]byte
 	if _, err := io.ReadFull(br, cmdByte[:]); err != nil {
@@ -132,7 +134,7 @@ func (s *Server) handleVLESS(conn net.Conn) {
 		}
 		s.connectAndRelay(respConn, user, destHost, destPort, preread)
 	case 0x02: // VLESS UDP (2-byte big-endian length-framed packets)
-		if (flow == FlowVision || s.spec.Flow == FlowVision) && destPort == 443 {
+		if (flow == FlowVision || (nodeWantsVision && s.spec.Flow == FlowVision)) && destPort == 443 {
 			// Per XTLS-Vision spec, reject UDP:443 QUIC so client falls back to TCP TLS 1.3
 			return
 		}
@@ -564,7 +566,8 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 		if hasAddr && netType != 0x02 {
 			continue
 		}
-		if (flow == FlowVision || s.spec.Flow == FlowVision) && hasAddr && port == 443 {
+		nodeWantsVision := (s.spec.Network == "" || s.spec.Network == "tcp") && s.spec.Flow == FlowVision
+		if (flow == FlowVision || nodeWantsVision) && hasAddr && port == 443 {
 			continue
 		}
 

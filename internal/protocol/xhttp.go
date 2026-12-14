@@ -2,25 +2,23 @@ package protocol
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 // XHTTP (Xray SplitHTTP) server transport. Supported modes, matching Xray's
 // defaults (session id and seq in the path, padding in the Referer
 // x_padding query): stream-one (one POST both ways), stream-up (POST up,
-// GET down) and packet-up (numbered POSTs up, GET down). Works over TLS h2,
-// h2c and HTTP/1.1.
+// GET down) and packet-up (numbered POSTs up, GET down). Works over REALITY,
+// TLS h2, h2c and HTTP/1.1.
 
 const (
 	xhttpMaxEachPost     = 1_000_000
@@ -57,7 +55,10 @@ func (l *chanListener) Accept() (net.Conn, error) {
 func (l *chanListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
 func (l *chanListener) Addr() net.Addr { return l.addr }
 
-// doneConn reports when net/http is finished with a connection.
+// doneConn reports when net/http is finished with a connection. Wrapping
+// already-encrypted *tls.Conn / *reality.Conn in doneConn lets net/http's
+// native UnencryptedHTTP2 + HTTP1 handler serve both HTTP/2 (including
+// REALITY + XHTTP H2 and TLS ALPN h2) and HTTP/1.1 while preserving ConnContext.
 type doneConn struct {
 	net.Conn
 	once sync.Once
@@ -65,18 +66,6 @@ type doneConn struct {
 }
 
 func (c *doneConn) Close() error {
-	c.once.Do(func() { close(c.done) })
-	return c.Conn.Close()
-}
-
-// tlsDoneConn keeps the *tls.Conn type visible to net/http so it negotiates h2.
-type tlsDoneConn struct {
-	*tls.Conn
-	once sync.Once
-	done chan struct{}
-}
-
-func (c *tlsDoneConn) Close() error {
 	c.once.Do(func() { close(c.done) })
 	return c.Conn.Close()
 }
@@ -99,17 +88,20 @@ func (s *Server) xhttpInit() {
 	s.xhttp.once.Do(func() {
 		s.xhttp.sessions = make(map[string]*xhttpSession)
 		s.xhttp.ln = &chanListener{ch: make(chan net.Conn), done: make(chan struct{}), addr: &net.TCPAddr{}}
-		h2s := &http2.Server{IdleTimeout: s.connIdleDur(30*time.Second, 300*time.Second)}
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetHTTP2(true)
+		protocols.SetUnencryptedHTTP2(true)
 		srv := &http.Server{
-			Handler:           h2c.NewHandler(http.HandlerFunc(s.serveXHTTP), h2s),
+			Handler:           http.HandlerFunc(s.serveXHTTP),
 			ReadHeaderTimeout: 15 * time.Second,
-			IdleTimeout:       120 * time.Second,
-			ErrorLog:          nil,
+			IdleTimeout:       s.connIdleDur(30*time.Second, 300*time.Second),
+			ErrorLog:          log.New(io.Discard, "", 0),
+			Protocols:         protocols,
 			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 				return context.WithValue(ctx, ctxKeyConn{}, c)
 			},
 		}
-		_ = http2.ConfigureServer(srv, h2s)
 		s.xhttp.srv = srv
 		go func() { _ = srv.Serve(s.xhttp.ln) }()
 	})
@@ -128,12 +120,7 @@ func (s *Server) serveXHTTPConn(conn net.Conn) {
 	s.xhttpInit()
 	_ = conn.SetDeadline(time.Time{})
 	done := make(chan struct{})
-	var c net.Conn
-	if tc, ok := conn.(*tls.Conn); ok {
-		c = &tlsDoneConn{Conn: tc, done: done}
-	} else {
-		c = &doneConn{Conn: conn, done: done}
-	}
+	c := &doneConn{Conn: conn, done: done}
 	select {
 	case s.xhttp.ln.ch <- c:
 	case <-s.xhttp.ln.done:
@@ -143,10 +130,11 @@ func (s *Server) serveXHTTPConn(conn net.Conn) {
 }
 
 type xhttpSession struct {
-	id    string
-	up    *xhttpUpload
-	ready chan struct{} // closed when the GET (download) arrived
-	once  sync.Once
+	id       string
+	up       *xhttpUpload
+	ready    chan struct{} // closed when the GET (download) arrived
+	once     sync.Once
+	getBound atomic.Bool
 }
 
 func (s *Server) xhttpSessionFor(id string) *xhttpSession {
@@ -190,7 +178,15 @@ func (s *Server) xhttpNotFound(w http.ResponseWriter) {
 func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 	outer, _ := r.Context().Value(ctxKeyConn{}).(net.Conn)
 	path := s.xhttpPath()
-	if !strings.HasPrefix(r.URL.Path, path) {
+	bare := strings.TrimSuffix(path, "/")
+	var rest string
+	switch {
+	case strings.HasPrefix(r.URL.Path, path):
+		rest = r.URL.Path[len(path):]
+	case bare != "" && r.URL.Path == bare:
+		// stream-one clients may request the exact path without trailing slash (e.g. POST /xhttp).
+		rest = ""
+	default:
 		s.xhttpNotFound(w)
 		return
 	}
@@ -215,15 +211,20 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST")
 	w.Header().Set("X-Padding", strings.Repeat("X", 100+int(time.Now().UnixNano()%900)))
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
+	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+		w.Header().Set("Access-Control-Allow-Methods", r.Header.Get("Access-Control-Request-Method"))
+		if reqHeaders := r.Header.Get("Access-Control-Request-Headers"); reqHeaders != "" {
+			w.Header().Set("Access-Control-Allow-Headers", reqHeaders)
+		} else {
+			w.Header().Set("Access-Control-Allow-Headers", "*")
+		}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	parts := strings.Split(strings.Trim(r.URL.Path[len(path):], "/"), "/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	sessionID, seq := "", ""
 	if len(parts) > 0 {
 		sessionID = parts[0]
@@ -232,7 +233,13 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 		seq = parts[1]
 	}
 	mode := s.spec.XHTTPMode
-	allowed := func(m string) bool { return mode == "" || mode == "auto" || mode == m }
+	allowed := func(m string) bool {
+		if mode == "" || mode == "auto" || mode == m {
+			return true
+		}
+		// Match Xray-core splithttp/hub.go: server mode "stream-up" also accepts "stream-one".
+		return mode == "stream-up" && m == "stream-one"
+	}
 
 	switch {
 	case sessionID == "" && r.Method != http.MethodGet:
@@ -295,6 +302,10 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	case sessionID != "" && r.Method == http.MethodGet:
 		sess := s.xhttpSessionFor(sessionID)
+		if !sess.getBound.CompareAndSwap(false, true) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
 		sess.once.Do(func() { close(sess.ready) })
 		defer s.dropXHTTPSession(sess)
 		s.xhttpDownload(w, r, outer, sess.up)
@@ -373,6 +384,7 @@ func (c *xhttpConn) Write(b []byte) (int, error) {
 func (c *xhttpConn) Close() error {
 	c.once.Do(func() {
 		close(c.closed)
+		_ = c.rc.SetReadDeadline(time.Now())
 		if cl, ok := c.r.(io.Closer); ok {
 			_ = cl.Close()
 		}

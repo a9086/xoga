@@ -227,6 +227,16 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 			if s, ok := cc["path"].(string); ok && s != "" {
 				spec.WSPath = s
 			}
+			if s, ok := cc["mode"].(string); ok && s != "" {
+				spec.XHTTPMode = strings.ToLower(strings.TrimSpace(s))
+			} else if s, ok := cc["xhttp_mode"].(string); ok && s != "" {
+				spec.XHTTPMode = strings.ToLower(strings.TrimSpace(s))
+			}
+			if s, ok := cc["serviceName"].(string); ok && s != "" {
+				spec.GRPCServiceName = s
+			} else if s, ok := cc["service_name"].(string); ok && s != "" {
+				spec.GRPCServiceName = s
+			}
 			if s, ok := cc["host"].(string); ok && s != "" {
 				spec.WSHost = s
 				if spec.ServerName == "" {
@@ -312,6 +322,11 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 				spec.AnyTLSPaddingScheme = s
 			}
 		}
+	}
+
+	spec.Network = NormalizeNetwork(spec.Network)
+	if spec.Network == "" {
+		spec.Network = "tcp"
 	}
 
 	applyConfigProtocolOverrides(c.cfg, spec)
@@ -534,12 +549,20 @@ func parseMetronServerString(srv string, spec *NodeSpec) {
 			}
 			lower := strings.ToLower(part)
 			switch lower {
-			case "ws":
+			case "ws", "websocket":
 				spec.Network = "ws"
 			case "tcp":
 				spec.Network = "tcp"
+			case "xhttp", "splithttp", "split-http":
+				spec.Network = "xhttp"
+			case "grpc", "gun":
+				spec.Network = "grpc"
+			case "httpupgrade", "http-upgrade", "http_upgrade":
+				spec.Network = "httpupgrade"
 			case "tls":
 				spec.TLSMode = 1
+			case "reality":
+				spec.TLSMode = 2
 			case "vless":
 				spec.Protocol = "vless"
 			default:
@@ -569,13 +592,17 @@ func parseMetronServerString(srv string, spec *NodeSpec) {
 					}
 				case "path":
 					spec.WSPath = v
+				case "mode", "xhttp_mode":
+					spec.XHTTPMode = strings.ToLower(v)
+				case "servicename", "service_name":
+					spec.GRPCServiceName = v
 				case "host", "sni", "peer":
 					spec.WSHost = v
 					if spec.ServerName == "" {
 						spec.ServerName = v
 					}
 				case "net", "network":
-					spec.Network = strings.ToLower(v)
+					spec.Network = NormalizeNetwork(v)
 				case "tls", "security":
 					if v == "2" || strings.EqualFold(v, "reality") {
 						spec.TLSMode = 2

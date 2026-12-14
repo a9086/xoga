@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -413,5 +414,104 @@ func TestPanelRedirectPolicyAndTruncateMsg(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusFound {
 		t.Fatalf("expected 302 (not followed) on cross-host redirect, got %d", resp2.StatusCode)
+	}
+}
+
+func TestUniProxyAndSSPanelVLESSRealityXHTTP(t *testing.T) {
+	// 1. Xboard UniProxy VLESS + REALITY + XHTTP with PHP-serialized empty `"headers": []`
+	uniSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"protocol": "vless",
+			"server_port": 443,
+			"network": "xhttp",
+			"network_settings": {
+				"path": "/secret-xhttp",
+				"host": "cdn.example.com",
+				"mode": "auto",
+				"headers": []
+			},
+			"tls": 2,
+			"flow": "",
+			"tls_settings": {
+				"server_name": "www.yahoo.co.jp",
+				"server_port": "443",
+				"private_key": "IK60eFbVnGncc1ciV2BhIUPpmeD1IFkipAMIgo1xNXo",
+				"short_id": "0123abcd"
+			}
+		}`))
+	}))
+	defer uniSrv.Close()
+
+	cfg := config.Default()
+	cfg.Type = "xboard"
+	cfg.ServerType = "vless"
+	cfg.NodeID = 10
+	cfg.NodeIDs = []int{10}
+	cfg.WebAPIURL = uniSrv.URL
+	cfg.WebAPIKey = "tok"
+
+	cli, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := cli.FetchNodeConfig(context.Background())
+	if err != nil {
+		t.Fatalf("FetchNodeConfig failed: %v", err)
+	}
+	if spec.Protocol != "vless" || spec.Network != "xhttp" || spec.TLSMode != 2 {
+		t.Fatalf("unexpected protocol/network/tls: %+v", spec)
+	}
+	if spec.WSPath != "/secret-xhttp" || spec.WSHost != "cdn.example.com" || spec.XHTTPMode != "auto" {
+		t.Fatalf("Xboard array headers broke network_settings parsing: path=%q host=%q mode=%q", spec.WSPath, spec.WSHost, spec.XHTTPMode)
+	}
+	if spec.RealityDest != "www.yahoo.co.jp:443" || spec.RealityPrivateKey == "" || len(spec.RealityShortIDs) != 1 || spec.RealityShortIDs[0] != "0123abcd" {
+		t.Fatalf("unexpected REALITY settings: %+v", spec)
+	}
+
+	// 2. SSPanel custom_config with splithttp alias + REALITY + mode
+	ssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "detect_rules") {
+			_, _ = w.Write([]byte(`{"ret":1,"data":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"ret": 1,
+			"data": {
+				"sort": 18,
+				"server": "node.example.com",
+				"custom_config": {
+					"server_port": 8443,
+					"network": "splithttp",
+					"path": "/ss-xh",
+					"mode": "stream-up",
+					"security": "reality",
+					"dest": "www.yahoo.co.jp:443",
+					"sni": "www.yahoo.co.jp",
+					"private_key": "IK60eFbVnGncc1ciV2BhIUPpmeD1IFkipAMIgo1xNXo",
+					"short_id": "abcd1234"
+				}
+			}
+		}`))
+	}))
+	defer ssSrv.Close()
+
+	scfg := config.Default()
+	scfg.Type = "sspanel"
+	scfg.ServerType = "auto"
+	scfg.NodeID = 20
+	scfg.NodeIDs = []int{20}
+	scfg.WebAPIURL = ssSrv.URL
+	scfg.WebAPIKey = "mukey"
+
+	scli, err := NewClient(scfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sspec, err := scli.FetchNodeConfig(context.Background())
+	if err != nil {
+		t.Fatalf("SSPanel FetchNodeConfig failed: %v", err)
+	}
+	if sspec.Protocol != "vless" || sspec.Network != "xhttp" || sspec.TLSMode != 2 || sspec.WSPath != "/ss-xh" || sspec.XHTTPMode != "stream-up" {
+		t.Fatalf("unexpected SSPanel XHTTP REALITY spec: %+v", sspec)
 	}
 }

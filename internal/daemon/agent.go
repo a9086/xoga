@@ -672,6 +672,9 @@ func listenerNeedsRestart(oldSpec, newSpec *panel.NodeSpec) bool {
 		oldSpec.ServerPort != newSpec.ServerPort ||
 		oldSpec.Network != newSpec.Network ||
 		oldSpec.WSPath != newSpec.WSPath ||
+		oldSpec.WSHost != newSpec.WSHost ||
+		oldSpec.XHTTPMode != newSpec.XHTTPMode ||
+		oldSpec.GRPCServiceName != newSpec.GRPCServiceName ||
 		oldSpec.Cipher != newSpec.Cipher ||
 		oldSpec.ServerKey != newSpec.ServerKey ||
 		oldSpec.TLSMode != newSpec.TLSMode ||

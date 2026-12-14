@@ -212,6 +212,30 @@ func formatRealityDest(host string, defaultPort int) string {
 	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(defaultPort))
 }
 
+func parseStringOrSlice(raw json.RawMessage) []string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	var arr []string
+	if json.Unmarshal(raw, &arr) == nil {
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			out = append(out, strings.TrimSpace(item))
+		}
+		return out
+	}
+	var single string
+	if json.Unmarshal(raw, &single) == nil && strings.TrimSpace(single) != "" {
+		var out []string
+		for _, part := range strings.Split(single, ",") {
+			out = append(out, strings.TrimSpace(part))
+		}
+		return out
+	}
+	return nil
+}
+
 func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) {
 	c.mu.Lock()
 	etag := c.configETag
@@ -358,19 +382,21 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 		}
 	}
 
-	// Extract WS path & host from networkSettings / network_settings
+	// Extract WS / gRPC / XHTTP settings from networkSettings / network_settings.
+	// Note: Xboard/PHP frequently serializes empty associative maps as `"headers": []`,
+	// so `headers` must be decoded via json.RawMessage to avoid failing the whole struct!
 	nsBytes := raw.NetworkSettings
 	if len(nsBytes) == 0 {
 		nsBytes = raw.NetSettingsAlt
 	}
 	if len(nsBytes) > 2 {
 		var ns struct {
-			Path         string            `json:"path"`
-			Headers      map[string]string `json:"headers"`
-			Host         string            `json:"host"`
-			ServiceName  string            `json:"serviceName"`
-			ServiceName2 string            `json:"service_name"`
-			Mode         string            `json:"mode"`
+			Path         string          `json:"path"`
+			Headers      json.RawMessage `json:"headers"`
+			Host         string          `json:"host"`
+			ServiceName  string          `json:"serviceName"`
+			ServiceName2 string          `json:"service_name"`
+			Mode         string          `json:"mode"`
 		}
 		if json.Unmarshal(nsBytes, &ns) == nil {
 			spec.WSPath = ns.Path
@@ -378,13 +404,18 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 			if spec.GRPCServiceName == "" {
 				spec.GRPCServiceName = ns.ServiceName2
 			}
-			spec.XHTTPMode = strings.ToLower(ns.Mode)
+			spec.XHTTPMode = strings.ToLower(strings.TrimSpace(ns.Mode))
 			if ns.Host != "" {
 				spec.WSHost = ns.Host
-			} else if h, ok := ns.Headers["Host"]; ok {
-				spec.WSHost = h
-			} else if h, ok := ns.Headers["host"]; ok {
-				spec.WSHost = h
+			} else if len(ns.Headers) > 2 && ns.Headers[0] == '{' {
+				var hdrs map[string]string
+				if json.Unmarshal(ns.Headers, &hdrs) == nil {
+					if h, ok := hdrs["Host"]; ok {
+						spec.WSHost = h
+					} else if h, ok := hdrs["host"]; ok {
+						spec.WSHost = h
+					}
+				}
 			}
 		}
 	}
@@ -396,13 +427,13 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	}
 	if len(tsBytes) > 2 {
 		var ts struct {
-			ServerName  string   `json:"server_name"`
-			ServerNames []string `json:"server_names"`
-			ServerPort  any      `json:"server_port"`
-			Dest        string   `json:"dest"`
-			ShortID     string   `json:"short_id"`
-			ShortIDs    []string `json:"short_ids"`
-			PrivateKey  string   `json:"private_key"`
+			ServerName  string          `json:"server_name"`
+			ServerNames json.RawMessage `json:"server_names"`
+			ServerPort  any             `json:"server_port"`
+			Dest        string          `json:"dest"`
+			ShortID     string          `json:"short_id"`
+			ShortIDs    json.RawMessage `json:"short_ids"`
+			PrivateKey  string          `json:"private_key"`
 		}
 		if json.Unmarshal(tsBytes, &ts) == nil {
 			if ts.ServerName != "" {
@@ -412,12 +443,12 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 				spec.RealityPrivateKey = strings.TrimSpace(ts.PrivateKey)
 			}
 			if ts.Dest != "" {
-				spec.RealityDest = strings.TrimSpace(ts.Dest)
+				spec.RealityDest = formatRealityDest(ts.Dest, parseAnyInt(ts.ServerPort))
 			} else if ts.ServerName != "" {
 				spec.RealityDest = formatRealityDest(ts.ServerName, parseAnyInt(ts.ServerPort))
 			}
-			if len(ts.ServerNames) > 0 {
-				spec.RealityServerNames = append(spec.RealityServerNames, ts.ServerNames...)
+			if sns := parseStringOrSlice(ts.ServerNames); len(sns) > 0 {
+				spec.RealityServerNames = append(spec.RealityServerNames, sns...)
 			} else if ts.ServerName != "" {
 				for _, sn := range strings.Split(ts.ServerName, ",") {
 					if s := strings.TrimSpace(sn); s != "" {
@@ -425,8 +456,8 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 					}
 				}
 			}
-			if len(ts.ShortIDs) > 0 {
-				spec.RealityShortIDs = append(spec.RealityShortIDs, ts.ShortIDs...)
+			if sids := parseStringOrSlice(ts.ShortIDs); len(sids) > 0 {
+				spec.RealityShortIDs = append(spec.RealityShortIDs, sids...)
 			} else if ts.ShortID != "" {
 				for _, sid := range strings.Split(ts.ShortID, ",") {
 					spec.RealityShortIDs = append(spec.RealityShortIDs, strings.TrimSpace(sid))
