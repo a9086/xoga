@@ -2,12 +2,20 @@ package protocol
 
 import (
 	"net/netip"
+	"runtime"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
-	ipHintSlots = 1 << 15 // power of two; 32768 * 8 bytes = 256 KiB lock-free table (keeps hit rate high with ~20k client IPs)
-	hotRingSize = 1024    // 1024 * 4 bytes = 4 KiB L1-resident active user index ring (supports 1000+ active users/node)
+	ipHintSlots           = 1 << 15 // power of two; 32768 * 8 bytes = 256 KiB lock-free table (keeps hit rate high with ~20k client IPs)
+	hotRingSize           = 1024    // 1024 * 4 bytes = 4 KiB L1-resident active user index ring (supports 1000+ active users/node)
+	udpInlineHotSlots     = 8       // max HotRing slots tested inline on the UDP ReadFrom goroutine before offloading
+	udpColdScanRatePerSec = 32      // max failed full-table UDP key scans per second per node
+	udpColdScanBurst      = 64      // initial/burst cold-scan budget (legitimate user matches refund their token)
+	udpColdTokenScale     = int64(time.Second) / udpColdScanRatePerSec
+	udpColdMaxTokens      = udpColdScanBurst * udpColdTokenScale
 )
 
 // ipHintCache is a zero-allocation, lock-free direct-mapped cache mapping client IP -> user slice index.
@@ -101,5 +109,66 @@ func (r *hotUserRing) Touch(slot int) {
 func (r *hotUserRing) Reset() {
 	for i := 0; i < hotRingSize; i++ {
 		r.slots[i].Store(0)
+	}
+}
+
+// udpColdScanLimiter bounds both concurrency and sustained CPU rate of full-table
+// UDP multi-user decryption scans when incoming datagrams miss ipHints and top HotRing slots.
+// Legitimate cold users refund their token immediately upon authentication, while spoofed
+// garbage UDP floods are shed in O(1) without stalling active users' DNS/QUIC packets.
+type udpColdScanLimiter struct {
+	mu       sync.Mutex
+	initDone bool
+	tokens   int64
+	lastNano int64
+	inFlight atomic.Int32
+}
+
+func maxUDPColdScanWorkers() int32 {
+	n := runtime.NumCPU()
+	if n < 2 {
+		return 2
+	}
+	if n > 4 {
+		return 4
+	}
+	return int32(n)
+}
+
+func (l *udpColdScanLimiter) Acquire() bool {
+	maxW := maxUDPColdScanWorkers()
+	if l.inFlight.Load() >= maxW {
+		return false
+	}
+	now := time.Now().UnixNano()
+	l.mu.Lock()
+	if !l.initDone {
+		l.initDone = true
+		l.tokens = udpColdMaxTokens
+		l.lastNano = now
+	} else if elapsed := now - l.lastNano; elapsed > 0 {
+		if elapsed >= udpColdMaxTokens {
+			l.tokens = udpColdMaxTokens
+		} else {
+			l.tokens = min(udpColdMaxTokens, l.tokens+elapsed)
+		}
+		l.lastNano = now
+	}
+	if l.tokens < udpColdTokenScale || l.inFlight.Load() >= maxW {
+		l.mu.Unlock()
+		return false
+	}
+	l.tokens -= udpColdTokenScale
+	l.inFlight.Add(1)
+	l.mu.Unlock()
+	return true
+}
+
+func (l *udpColdScanLimiter) Release(matched bool) {
+	l.inFlight.Add(-1)
+	if matched {
+		l.mu.Lock()
+		l.tokens = min(udpColdMaxTokens, l.tokens+udpColdTokenScale)
+		l.mu.Unlock()
 	}
 }

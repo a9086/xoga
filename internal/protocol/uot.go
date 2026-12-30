@@ -99,16 +99,25 @@ func (s *Server) serveUoT(st net.Conn, user *stats.UserEntry, isV2 bool) {
 			defer bufpool.Put(bp)
 
 			nextWait := idleDur
+			var fastTimeouts int
 			for {
 				if user.IsDisabled() {
 					_ = st.Close()
 					return
 				}
 				_ = pc.SetReadDeadline(time.Now().Add(nextWait))
+				readStart := time.Now()
 				n, raddr, rerr := pc.ReadFrom(buf)
 				if rerr != nil {
-					var ne net.Error
-					if errors.As(rerr, &ne) && ne.Timeout() {
+					if isNetTimeoutErr(rerr) && !user.IsDisabled() {
+						if isFastTimeout(time.Since(readStart), nextWait) {
+							fastTimeouts++
+							if fastTimeouts >= 2 {
+								return
+							}
+						} else {
+							fastTimeouts = 0
+						}
 						if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
 							nextWait = rem
 							continue
@@ -116,6 +125,7 @@ func (s *Server) serveUoT(st net.Conn, user *stats.UserEntry, isV2 bool) {
 					}
 					return
 				}
+				fastTimeouts = 0
 				nextWait = idleDur
 				ua, ok := raddr.(*net.UDPAddr)
 				if !ok || ua == nil || ua.IP == nil {
@@ -208,6 +218,7 @@ func (s *Server) serveUoT(st net.Conn, user *stats.UserEntry, isV2 bool) {
 	defer bufpool.Put(bp)
 
 	nextWait := idleDur
+	var fastTimeouts int
 	for {
 		if user.IsDisabled() {
 			break
@@ -219,9 +230,18 @@ func (s *Server) serveUoT(st net.Conn, user *stats.UserEntry, isV2 bool) {
 			// Read the first byte (address family) separately so we only retry on timeout
 			// when 0 bytes of the frame were consumed; any mid-frame timeout breaks cleanly.
 			var af [1]byte
+			readStart := time.Now()
 			rn, rerr := st.Read(af[:])
 			if rn == 0 {
-				if errors.Is(rerr, context.DeadlineExceeded) {
+				if isNetTimeoutErr(rerr) && !user.IsDisabled() {
+					if isFastTimeout(time.Since(readStart), nextWait) {
+						fastTimeouts++
+						if fastTimeouts >= 2 {
+							break
+						}
+					} else {
+						fastTimeouts = 0
+					}
 					if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
 						nextWait = rem
 						continue
@@ -229,6 +249,7 @@ func (s *Server) serveUoT(st net.Conn, user *stats.UserEntry, isV2 bool) {
 				}
 				break
 			}
+			fastTimeouts = 0
 			nextWait = idleDur
 			_ = st.SetReadDeadline(time.Now().Add(idleDur))
 			var aerr error
@@ -240,9 +261,18 @@ func (s *Server) serveUoT(st net.Conn, user *stats.UserEntry, isV2 bool) {
 				break
 			}
 		} else {
+			readStart := time.Now()
 			rn, rerr := st.Read(l2[:1])
 			if rn == 0 {
-				if errors.Is(rerr, context.DeadlineExceeded) {
+				if isNetTimeoutErr(rerr) && !user.IsDisabled() {
+					if isFastTimeout(time.Since(readStart), nextWait) {
+						fastTimeouts++
+						if fastTimeouts >= 2 {
+							break
+						}
+					} else {
+						fastTimeouts = 0
+					}
 					if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
 						nextWait = rem
 						continue
@@ -250,6 +280,7 @@ func (s *Server) serveUoT(st net.Conn, user *stats.UserEntry, isV2 bool) {
 				}
 				break
 			}
+			fastTimeouts = 0
 			nextWait = idleDur
 			_ = st.SetReadDeadline(time.Now().Add(idleDur))
 			if _, err := io.ReadFull(st, l2[1:]); err != nil {

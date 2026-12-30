@@ -166,6 +166,11 @@ services:
       nofile:
         soft: 1048576
         hard: 1048576
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - IS_DOCKER=true
       - TZ=Asia/Shanghai

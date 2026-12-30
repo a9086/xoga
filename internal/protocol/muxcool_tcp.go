@@ -3,7 +3,6 @@ package protocol
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"sync"
@@ -244,13 +243,18 @@ func (s *Server) runMuxTCPSubSession(
 	fbuf := *rbp
 	defer bufpool.Put(rbp)
 
+	nextWait := idleDur
+	var fastTimeouts int
 	for {
 		if user.IsDisabled() || sub.aborted.Load() {
 			return
 		}
-		_ = remoteConn.SetReadDeadline(time.Now().Add(idleDur))
+		_ = remoteConn.SetReadDeadline(time.Now().Add(nextWait))
+		readStart := time.Now()
 		n, rerr := remoteConn.Read(fbuf[8 : 8+maxMuxChunk])
 		if n > 0 {
+			fastTimeouts = 0
+			nextWait = idleDur
 			touch()
 			if ul := user.EffectiveLimiter(); ul != nil {
 				ul.Wait(n)
@@ -264,10 +268,21 @@ func (s *Server) runMuxTCPSubSession(
 			}
 		}
 		if rerr != nil {
-			var ne net.Error
-			if errors.As(rerr, &ne) && ne.Timeout() && !user.IsDisabled() && !sub.aborted.Load() &&
-				time.Since(time.Unix(0, lastActive.Load())) < idleDur {
-				continue
+			if isNetTimeoutErr(rerr) && !user.IsDisabled() && !sub.aborted.Load() {
+				if n == 0 && isFastTimeout(time.Since(readStart), nextWait) {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						isErr := !sub.aborted.Load()
+						_ = writeFrame(encodeMuxTCPEndFrame(sid, isErr))
+						return
+					}
+				} else {
+					fastTimeouts = 0
+				}
+				if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
+					nextWait = rem
+					continue
+				}
 			}
 			isErr := rerr != io.EOF && !sub.aborted.Load()
 			_ = writeFrame(encodeMuxTCPEndFrame(sid, isErr))

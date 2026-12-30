@@ -212,8 +212,10 @@ func (v *vlessRespConn) FlushResponseHeader() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !v.sentResp.Load() {
-		v.sentResp.Store(true)
 		_, err := v.Conn.Write([]byte{0x00, 0x00})
+		if err == nil {
+			v.sentResp.Store(true)
+		}
 		return err
 	}
 	return nil
@@ -225,15 +227,16 @@ func (v *vlessRespConn) Write(p []byte) (int, error) {
 	}
 	v.mu.Lock()
 	if !v.sentResp.Load() {
-		v.sentResp.Store(true)
 		if _, isTCP := v.Conn.(*net.TCPConn); isTCP {
 			hdr := [2]byte{0x00, 0x00}
 			bufs := net.Buffers{hdr[:], p}
 			n, err := bufs.WriteTo(v.Conn)
-			v.mu.Unlock()
 			if n >= 2 {
+				v.sentResp.Store(true)
+				v.mu.Unlock()
 				return int(n - 2), err
 			}
+			v.mu.Unlock()
 			return 0, err
 		}
 		// Coalesce 2-byte VLESS header + first payload into one Write for TLS / WS / REALITY
@@ -245,10 +248,12 @@ func (v *vlessRespConn) Write(p []byte) (int, error) {
 		copy(combined[2:], p)
 		n, err := v.Conn.Write(combined)
 		bufpool.Put(bp)
-		v.mu.Unlock()
 		if n >= 2 {
+			v.sentResp.Store(true)
+			v.mu.Unlock()
 			return n - 2, err
 		}
+		v.mu.Unlock()
 		return 0, err
 	}
 	v.mu.Unlock()
@@ -262,6 +267,7 @@ func (s *Server) handleVLESSUDP(conn net.Conn, reader io.Reader, user *stats.Use
 		return
 	}
 	defer user.ReleaseSession(connID)
+	markStreamAuthenticated(conn)
 
 	route := s.aclEng.Load().DecideForNode(s.cfg.NodeID, destHost, destPort, "", "")
 	if route.Action == acl.ActionBlock {
@@ -296,16 +302,34 @@ func (s *Server) handleVLESSUDP(conn net.Conn, reader io.Reader, user *stats.Use
 		buf := *bp
 		defer bufpool.Put(bp)
 
+		nextWait := idleDur
+		var fastTimeouts int
 		for {
-			_ = targetUDP.SetReadDeadline(time.Now().Add(idleDur))
+			if user.IsDisabled() {
+				return
+			}
+			_ = targetUDP.SetReadDeadline(time.Now().Add(nextWait))
+			readStart := time.Now()
 			n, _, err := targetUDP.ReadFrom(buf[2:])
 			if err != nil {
-				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idleDur {
-					continue
+				if isNetTimeoutErr(err) && !user.IsDisabled() {
+					if isFastTimeout(time.Since(readStart), nextWait) {
+						fastTimeouts++
+						if fastTimeouts >= 2 {
+							return
+						}
+					} else {
+						fastTimeouts = 0
+					}
+					if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
+						nextWait = rem
+						continue
+					}
 				}
 				return
 			}
+			fastTimeouts = 0
+			nextWait = idleDur
 			lastActive.Store(time.Now().UnixNano())
 			if ul := user.EffectiveLimiter(); ul != nil {
 				ul.Wait(n)
@@ -325,19 +349,37 @@ func (s *Server) handleVLESSUDP(conn net.Conn, reader io.Reader, user *stats.Use
 	inBuf := *bp
 	defer bufpool.Put(bp)
 
+	nextWait := idleDur
+	var fastTimeouts int
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(idleDur))
+		if user.IsDisabled() {
+			break
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(nextWait))
 		var lb [2]byte
 		// Read the first byte separately: if 0 bytes were read before timeout while
 		// downlink is still active, we can safely retry without desyncing framing.
+		readStart := time.Now()
 		rn, err := reader.Read(lb[:1])
 		if rn == 0 {
-			var ne net.Error
-			if err != nil && errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idleDur {
-				continue
+			if err != nil && isNetTimeoutErr(err) && !user.IsDisabled() {
+				if isFastTimeout(time.Since(readStart), nextWait) {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						break
+					}
+				} else {
+					fastTimeouts = 0
+				}
+				if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
+					nextWait = rem
+					continue
+				}
 			}
 			break
 		}
+		fastTimeouts = 0
+		nextWait = idleDur
 		_ = conn.SetReadDeadline(time.Now().Add(idleDur))
 		if _, err := io.ReadFull(reader, lb[1:]); err != nil {
 			break
@@ -387,6 +429,7 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 		return
 	}
 	defer user.ReleaseMuxSession(connID)
+	markStreamAuthenticated(conn)
 
 	idleDur := s.udpIdleDur(10*time.Second, 60*time.Second)
 	muxIdleDur := idleDur
@@ -669,19 +712,34 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 					rbuf := *rbp
 					defer bufpool.Put(rbp)
 
+					nextWait := idleDur
+					var fastTimeouts int
 					for {
 						if user.IsDisabled() {
 							return
 						}
-						_ = sub.pc.SetReadDeadline(time.Now().Add(idleDur))
+						_ = sub.pc.SetReadDeadline(time.Now().Add(nextWait))
+						readStart := time.Now()
 						rn, raddr, rerr := sub.pc.ReadFrom(rbuf)
 						if rerr != nil {
-							var ne net.Error
-							if errors.As(rerr, &ne) && ne.Timeout() && time.Since(time.Unix(0, sub.lastSeen.Load())) < idleDur {
-								continue
+							if isNetTimeoutErr(rerr) && !user.IsDisabled() {
+								if isFastTimeout(time.Since(readStart), nextWait) {
+									fastTimeouts++
+									if fastTimeouts >= 2 {
+										return
+									}
+								} else {
+									fastTimeouts = 0
+								}
+								if rem, ok := remainingIdleWait(&sub.lastSeen, idleDur); ok {
+									nextWait = rem
+									continue
+								}
 							}
 							return
 						}
+						fastTimeouts = 0
+						nextWait = idleDur
 						ua, ok := raddr.(*net.UDPAddr)
 						if !ok || ua == nil || ua.IP == nil || rn <= 0 {
 							continue

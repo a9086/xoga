@@ -82,6 +82,7 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 		return
 	}
 	defer user.ReleaseSession(connID)
+	markStreamAuthenticated(conn)
 
 	idleDur := s.udpIdleDur(10*time.Second, 60*time.Second)
 
@@ -127,16 +128,25 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 			defer bufpool.Put(bp)
 
 			nextWait := idleDur
+			var fastTimeouts int
 			for {
 				if user.IsDisabled() {
 					_ = conn.Close()
 					return
 				}
 				_ = pc.SetReadDeadline(time.Now().Add(nextWait))
+				readStart := time.Now()
 				n, raddr, rerr := pc.ReadFrom(buf)
 				if rerr != nil {
-					var ne net.Error
-					if errors.As(rerr, &ne) && ne.Timeout() {
+					if isNetTimeoutErr(rerr) && !user.IsDisabled() {
+						if isFastTimeout(time.Since(readStart), nextWait) {
+							fastTimeouts++
+							if fastTimeouts >= 2 {
+								return
+							}
+						} else {
+							fastTimeouts = 0
+						}
 						if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
 							nextWait = rem
 							continue
@@ -144,6 +154,7 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 					}
 					return
 				}
+				fastTimeouts = 0
 				nextWait = idleDur
 				ua, ok := raddr.(*net.UDPAddr)
 				if !ok {
@@ -217,6 +228,7 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 	defer bufpool.Put(bp)
 
 	nextWait := idleDur
+	var fastTimeouts int
 	for {
 		if user.IsDisabled() {
 			break
@@ -225,10 +237,18 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 		// Read the first byte (ATYP) separately: only retry on timeout when 0 bytes
 		// were consumed so partial reads can never desynchronize the stream.
 		var atyp [1]byte
+		readStart := time.Now()
 		rn, err := conn.Read(atyp[:])
 		if rn == 0 {
-			var ne net.Error
-			if err != nil && errors.As(err, &ne) && ne.Timeout() {
+			if err != nil && isNetTimeoutErr(err) && !user.IsDisabled() {
+				if isFastTimeout(time.Since(readStart), nextWait) {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						break
+					}
+				} else {
+					fastTimeouts = 0
+				}
 				if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
 					nextWait = rem
 					continue
@@ -236,6 +256,7 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 			}
 			break
 		}
+		fastTimeouts = 0
 		nextWait = idleDur
 		_ = conn.SetReadDeadline(time.Now().Add(idleDur))
 		host, port, err := parseSOCKS5AddrWithAtyp(conn, atyp[0])

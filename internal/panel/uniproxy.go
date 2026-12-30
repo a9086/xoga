@@ -198,18 +198,42 @@ func firstCSVHost(s string) string {
 	return ""
 }
 
-func formatRealityDest(host string, defaultPort int) string {
-	host = firstCSVHost(host)
-	if host == "" {
+func splitCSVNonEmpty(items ...string) []string {
+	var out []string
+	for _, item := range items {
+		for _, part := range strings.Split(item, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func formatRealityDest(raw string, defaultPort int) string {
+	parts := splitCSVNonEmpty(raw)
+	if len(parts) == 0 {
 		return ""
 	}
-	if _, _, err := net.SplitHostPort(host); err == nil {
-		return host
+	first := parts[0]
+	if h, p, err := net.SplitHostPort(first); err == nil && h != "" && p != "" {
+		return net.JoinHostPort(h, p)
 	}
-	if defaultPort <= 0 {
-		defaultPort = 443
+	portStr := ""
+	if len(parts) > 1 {
+		if _, p, err := net.SplitHostPort(parts[len(parts)-1]); err == nil && p != "" {
+			if n, nerr := strconv.Atoi(p); nerr == nil && n > 0 && n <= 65535 {
+				portStr = p
+			}
+		}
 	}
-	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(defaultPort))
+	if portStr == "" {
+		if defaultPort <= 0 {
+			defaultPort = 443
+		}
+		portStr = strconv.Itoa(defaultPort)
+	}
+	return net.JoinHostPort(strings.Trim(first, "[]"), portStr)
 }
 
 func parseStringOrSlice(raw json.RawMessage) []string {
@@ -219,19 +243,11 @@ func parseStringOrSlice(raw json.RawMessage) []string {
 	}
 	var arr []string
 	if json.Unmarshal(raw, &arr) == nil {
-		out := make([]string, 0, len(arr))
-		for _, item := range arr {
-			out = append(out, strings.TrimSpace(item))
-		}
-		return out
+		return splitCSVNonEmpty(arr...)
 	}
 	var single string
 	if json.Unmarshal(raw, &single) == nil && strings.TrimSpace(single) != "" {
-		var out []string
-		for _, part := range strings.Split(single, ",") {
-			out = append(out, strings.TrimSpace(part))
-		}
-		return out
+		return splitCSVNonEmpty(single)
 	}
 	return nil
 }
@@ -425,6 +441,7 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	if len(tsBytes) == 0 {
 		tsBytes = raw.TLSSettingsAlt
 	}
+	tsServerPort := 0
 	if len(tsBytes) > 2 {
 		var ts struct {
 			ServerName  string          `json:"server_name"`
@@ -436,6 +453,7 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 			PrivateKey  string          `json:"private_key"`
 		}
 		if json.Unmarshal(tsBytes, &ts) == nil {
+			tsServerPort = parseAnyInt(ts.ServerPort)
 			if ts.ServerName != "" {
 				spec.ServerName = ts.ServerName
 			}
@@ -443,18 +461,14 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 				spec.RealityPrivateKey = strings.TrimSpace(ts.PrivateKey)
 			}
 			if ts.Dest != "" {
-				spec.RealityDest = formatRealityDest(ts.Dest, parseAnyInt(ts.ServerPort))
+				spec.RealityDest = formatRealityDest(ts.Dest, tsServerPort)
 			} else if ts.ServerName != "" {
-				spec.RealityDest = formatRealityDest(ts.ServerName, parseAnyInt(ts.ServerPort))
+				spec.RealityDest = formatRealityDest(ts.ServerName, tsServerPort)
 			}
 			if sns := parseStringOrSlice(ts.ServerNames); len(sns) > 0 {
 				spec.RealityServerNames = append(spec.RealityServerNames, sns...)
 			} else if ts.ServerName != "" {
-				for _, sn := range strings.Split(ts.ServerName, ",") {
-					if s := strings.TrimSpace(sn); s != "" {
-						spec.RealityServerNames = append(spec.RealityServerNames, s)
-					}
-				}
+				spec.RealityServerNames = append(spec.RealityServerNames, splitCSVNonEmpty(ts.ServerName)...)
 			}
 			if sids := parseStringOrSlice(ts.ShortIDs); len(sids) > 0 {
 				spec.RealityShortIDs = append(spec.RealityShortIDs, sids...)
@@ -467,13 +481,25 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	}
 
 	applyConfigProtocolOverrides(c.cfg, spec)
-	if spec.TLSMode == 2 && spec.RealityPrivateKey == "" {
-		// V2bX / V2Board deterministic X25519 private key derivation fallback
-		sum := sha256.Sum256([]byte("vless" + c.cfg.WebAPIKey))
-		sum[0] &= 248
-		sum[31] &= 127
-		sum[31] |= 64
-		spec.RealityPrivateKey = base64.RawURLEncoding.EncodeToString(sum[:])
+	if spec.TLSMode == 2 {
+		if len(spec.RealityServerNames) == 0 && spec.ServerName != "" {
+			spec.RealityServerNames = splitCSVNonEmpty(spec.ServerName)
+		}
+		if spec.RealityDest != "" {
+			spec.RealityDest = formatRealityDest(spec.RealityDest, tsServerPort)
+		} else if len(spec.RealityServerNames) > 0 {
+			spec.RealityDest = formatRealityDest(spec.RealityServerNames[0], tsServerPort)
+		} else if spec.ServerName != "" {
+			spec.RealityDest = formatRealityDest(spec.ServerName, tsServerPort)
+		}
+		if spec.RealityPrivateKey == "" {
+			// V2bX / V2Board deterministic X25519 private key derivation fallback
+			sum := sha256.Sum256([]byte("vless" + c.cfg.WebAPIKey))
+			sum[0] &= 248
+			sum[31] &= 127
+			sum[31] |= 64
+			spec.RealityPrivateKey = base64.RawURLEncoding.EncodeToString(sum[:])
+		}
 	}
 
 	// Convert dynamic panel routes; action_value may name a custom_outbounds tag.
@@ -628,7 +654,7 @@ func applyConfigProtocolOverrides(cfg *config.Config, spec *NodeSpec) {
 		spec.Flow = cfg.VLESSFlow
 	}
 	if cfg.RealityDest != "" {
-		spec.RealityDest = cfg.RealityDest
+		spec.RealityDest = formatRealityDest(cfg.RealityDest, 443)
 	}
 	if cfg.RealityPrivateKey != "" {
 		spec.RealityPrivateKey = cfg.RealityPrivateKey
@@ -637,7 +663,7 @@ func applyConfigProtocolOverrides(cfg *config.Config, spec *NodeSpec) {
 		spec.RealityShortIDs = append([]string(nil), cfg.RealityShortIDs...)
 	}
 	if len(cfg.RealityServerNames) > 0 {
-		spec.RealityServerNames = append([]string(nil), cfg.RealityServerNames...)
+		spec.RealityServerNames = splitCSVNonEmpty(cfg.RealityServerNames...)
 	}
 	if cfg.Hy2Obfs != "" {
 		spec.Hy2Obfs = normalizeHy2Obfs(cfg.Hy2Obfs)

@@ -41,6 +41,7 @@ func tryCopyFromRawTCP(
 	var lastReadDL time.Time
 	var lastReadEffIdle time.Duration
 	var lastWriteDL time.Time
+	var fastTimeouts int
 	writeRefresh := deadlineRefreshInterval(idleTimeout)
 
 	for {
@@ -61,6 +62,7 @@ func tryCopyFromRawTCP(
 		var nr int
 		var readErr error
 		var eof bool
+		readStart := time.Now()
 
 		rerr := rawConn.Read(func(fd uintptr) bool {
 			if bp == nil {
@@ -91,6 +93,7 @@ func tryCopyFromRawTCP(
 		})
 
 		if nr > 0 {
+			fastTimeouts = 0
 			now := time.Now()
 			if lastActive != nil {
 				lastActive.Store(now.UnixNano())
@@ -126,6 +129,15 @@ func tryCopyFromRawTCP(
 		}
 		if rerr != nil {
 			if isNetTimeout(rerr) && !(user != nil && user.IsDisabled()) && !(abortPeer != nil && abortPeer.Load()) {
+				minWait := min(effIdle/4, 25*time.Millisecond)
+				if nr == 0 && time.Since(readStart) < minWait {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						return true
+					}
+				} else {
+					fastTimeouts = 0
+				}
 				if isStreamStillActive(lastActive, effectiveIdle(idleTimeout, peerDone)) {
 					lastReadDL = time.Time{}
 					continue

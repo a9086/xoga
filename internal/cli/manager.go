@@ -370,13 +370,32 @@ func LifecycleAction(action, instance string) error {
 	return nil
 }
 
+func validCustomName(name string) bool {
+	return name != "default" && name != "xoga" && validInstanceRe.MatchString(name)
+}
+
+type instanceResolver func(string) (string, string, string)
+
+func systemctl(args ...string) (string, error) {
+	out, err := exec.Command("systemctl", args...).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		var detail string
+		if errors.As(err, &exit) {
+			detail = strings.TrimSpace(string(exit.Stderr))
+		}
+		return "", fmt.Errorf("systemctl %s: %w %s", strings.Join(args, " "), err, detail)
+	}
+	return string(out), nil
+}
+
 func CreateInstance(args []string) error {
 	if len(args) == 0 {
 		return errors.New("用法: xoga new <name> [k1=v1 k2=v2 ...]")
 	}
 	instName := strings.TrimSpace(args[0])
-	if !validInstanceRe.MatchString(instName) || instName == "xoga" {
-		return fmt.Errorf("无效实例名 %q (仅支持字母/数字/下划线/短横线，且不能为 xoga)", instName)
+	if !validCustomName(instName) {
+		return fmt.Errorf("无效实例名 %q (仅支持字母/数字/下划线/短横线，且不能为 xoga 或 default)", instName)
 	}
 	_, unit, confPath := ResolveUnitAndConfig(instName)
 	if fileExists(confPath) {
@@ -392,9 +411,11 @@ func CreateInstance(args []string) error {
 		fmt.Printf("  + %s\n", kv)
 	}
 
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-	if err := exec.Command("systemctl", "enable", unit).Run(); err != nil {
-		return fmt.Errorf("设置开机自启失败 (%s): %w", unit, err)
+	if _, err := systemctl("daemon-reload"); err != nil {
+		return fmt.Errorf("配置已保留在 %s: %w", confPath, err)
+	}
+	if _, err := systemctl("enable", unit); err != nil {
+		return fmt.Errorf("配置已保留在 %s: %w", confPath, err)
 	}
 	if len(args[1:]) > 0 {
 		if err := exec.Command("systemctl", "restart", unit).Run(); err != nil {
@@ -409,19 +430,24 @@ func CreateInstance(args []string) error {
 }
 
 func RemoveInstances(names []string) error {
+	return removeInstances(names, ResolveUnitAndConfig)
+}
+func removeInstances(names []string, resolve instanceResolver) error {
 	if len(names) == 0 {
 		return errors.New("用法: xoga remove <name> [name...]")
 	}
 	for _, n := range names {
-		if n == "xoga" || n == "default" {
-			return errors.New("默认实例不可通过 remove 删除，若需完全卸载请使用 `xoga uninstall`")
+		if !validCustomName(strings.TrimSpace(n)) {
+			return fmt.Errorf("无效或保留的实例名 %q", n)
 		}
-		if !validInstanceRe.MatchString(strings.TrimSpace(n)) {
-			return fmt.Errorf("无效实例名 %q", n)
+	}
+	for _, raw := range names {
+		n, unit, confPath := resolve(strings.TrimSpace(raw))
+		for _, action := range []string{"stop", "disable"} {
+			if _, err := systemctl(action, unit); err != nil {
+				return fmt.Errorf("未删除配置 %s: %w", confPath, err)
+			}
 		}
-		_, unit, confPath := ResolveUnitAndConfig(n)
-		_ = exec.Command("systemctl", "stop", unit).Run()
-		_ = exec.Command("systemctl", "disable", unit).Run()
 		if err := os.Remove(confPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -431,14 +457,16 @@ func RemoveInstances(names []string) error {
 }
 
 func RenameInstance(oldName, newName string) error {
+	return renameInstance(oldName, newName, ResolveUnitAndConfig)
+}
+func renameInstance(oldName, newName string, resolve instanceResolver) error {
 	oldName = strings.TrimSpace(oldName)
 	newName = strings.TrimSpace(newName)
-	if oldName == "xoga" || oldName == "default" || newName == "xoga" || newName == "default" ||
-		!validInstanceRe.MatchString(oldName) || !validInstanceRe.MatchString(newName) {
+	if !validCustomName(oldName) || !validCustomName(newName) {
 		return errors.New("不支持重命名默认实例 xoga，或实例名称不合法")
 	}
-	_, oldUnit, oldConf := ResolveUnitAndConfig(oldName)
-	_, newUnit, newConf := ResolveUnitAndConfig(newName)
+	_, oldUnit, oldConf := resolve(oldName)
+	_, newUnit, newConf := resolve(newName)
 	if !fileExists(oldConf) {
 		return fmt.Errorf("实例 [%s] 不存在", oldName)
 	}
@@ -446,16 +474,59 @@ func RenameInstance(oldName, newName string) error {
 		return fmt.Errorf("目标实例 [%s] 已存在", newName)
 	}
 
-	wasActive := InspectInstance(oldName).Active
-	_ = exec.Command("systemctl", "stop", oldUnit).Run()
-	_ = exec.Command("systemctl", "disable", oldUnit).Run()
-
-	if err := os.Rename(oldConf, newConf); err != nil {
+	out, err := systemctl("show", oldUnit, "-p", "ActiveState,UnitFileState")
+	if err != nil {
 		return err
 	}
-	_ = exec.Command("systemctl", "enable", newUnit).Run()
-	if wasActive {
-		_ = exec.Command("systemctl", "start", newUnit).Run()
+	fields := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			fields[k] = v
+		}
+	}
+	active, enabled := fields["ActiveState"], fields["UnitFileState"]
+	if (active != "active" && active != "inactive" && active != "failed") || (enabled != "enabled" && enabled != "disabled") {
+		return fmt.Errorf("无法安全重命名 %s (ActiveState=%s, UnitFileState=%s)", oldUnit, active, enabled)
+	}
+	var undo []func() error
+	rollback := func(cause error) error {
+		for i := len(undo) - 1; i >= 0; i-- {
+			if e := undo[i](); e != nil {
+				cause = errors.Join(cause, fmt.Errorf("回滚失败: %w", e))
+			}
+		}
+		return cause
+	}
+	step := func(action, unit, inverse string) error {
+		if _, err := systemctl(action, unit); err != nil {
+			return rollback(err)
+		}
+		undo = append(undo, func() error { _, err := systemctl(inverse, unit); return err })
+		return nil
+	}
+	if active == "active" {
+		if err := step("stop", oldUnit, "start"); err != nil {
+			return err
+		}
+	}
+	if enabled == "enabled" {
+		if err := step("disable", oldUnit, "enable"); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(oldConf, newConf); err != nil {
+		return rollback(err)
+	}
+	undo = append(undo, func() error { return os.Rename(newConf, oldConf) })
+	if enabled == "enabled" {
+		if err := step("enable", newUnit, "disable"); err != nil {
+			return err
+		}
+	}
+	if active == "active" {
+		if _, err := systemctl("start", newUnit); err != nil {
+			return rollback(err)
+		}
 	}
 	fmt.Printf("%s实例 [%s] 已重命名为 [%s]%s\n", ansiGreen, oldName, newName, ansiPlain)
 	return nil

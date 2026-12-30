@@ -291,7 +291,7 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 	// 2. L1-cached active hot-user ring (for L4 transit relays sharing 1 source IP across thousands of streams)
 	if matched == nil {
 		for slot := 0; slot < hotRingSize; slot++ {
-			enc := int(s.hotRing.slots[slot].Load())
+			enc := int(idx.HotRing.slots[slot].Load())
 			if enc == 0 {
 				break
 			}
@@ -303,7 +303,7 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 			if checkVMessBlock(blocks[uIdx], authSlice, scratch, minTS) {
 				matched = &idx.VMessUsers[uIdx]
 				s.ipHints.Store(clientIP, uIdx)
-				s.hotRing.Touch(slot)
+				idx.HotRing.Touch(slot)
 				break
 			}
 		}
@@ -317,7 +317,7 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 			if checkVMessBlock(blk, authSlice, scratch, minTS) {
 				matched = &idx.VMessUsers[i]
 				s.ipHints.Store(clientIP, i)
-				s.hotRing.Promote(i)
+				idx.HotRing.Promote(i)
 				break
 			}
 		}
@@ -478,6 +478,7 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 		return
 	}
 	defer user.ReleaseSession(connID)
+	markStreamAuthenticated(vmConn)
 
 	route := s.aclEng.Load().DecideForNode(s.cfg.NodeID, destHost, destPort, "", "")
 	if route.Action == acl.ActionBlock {
@@ -497,13 +498,10 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 	}
 	defer targetUDP.Close()
 
-	idleDur := time.Duration(s.cfg.UDPIdleSec) * time.Second
-	if idleDur < 10*time.Second {
-		idleDur = 60 * time.Second
-	}
+	idleDur := s.udpIdleDur(10*time.Second, 60*time.Second)
 
 	var lastActive atomic.Int64
-	lastActive.Store(time.Now().Unix())
+	lastActive.Store(time.Now().UnixNano())
 
 	done := make(chan struct{})
 	go func() {
@@ -514,20 +512,38 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 		bp := bufpool.Get(bufpool.MaxUDPSize)
 		buf := *bp
 		defer bufpool.Put(bp)
+		nextWait := idleDur
+		var fastTimeouts int
 		for {
-			_ = targetUDP.SetReadDeadline(time.Now().Add(idleDur))
+			if user.IsDisabled() {
+				return
+			}
+			_ = targetUDP.SetReadDeadline(time.Now().Add(nextWait))
+			readStart := time.Now()
 			n, _, err := targetUDP.ReadFrom(buf)
 			if err != nil {
-				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(lastActive.Load(), 0)) < idleDur {
-					continue
+				if isNetTimeoutErr(err) && !user.IsDisabled() {
+					if isFastTimeout(time.Since(readStart), nextWait) {
+						fastTimeouts++
+						if fastTimeouts >= 2 {
+							return
+						}
+					} else {
+						fastTimeouts = 0
+					}
+					if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
+						nextWait = rem
+						continue
+					}
 				}
 				return
 			}
+			fastTimeouts = 0
+			nextWait = idleDur
 			if n <= 0 || n > 65535-80 {
 				continue
 			}
-			lastActive.Store(time.Now().Unix())
+			lastActive.Store(time.Now().UnixNano())
 			if ul := user.EffectiveLimiter(); ul != nil {
 				ul.Wait(n)
 			}
@@ -545,20 +561,38 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 	inBuf := *bp
 	defer bufpool.Put(bp)
 
+	nextWait := idleDur
+	var fastTimeouts int
 	for {
-		_ = vmConn.SetReadDeadline(time.Now().Add(idleDur))
+		if user.IsDisabled() {
+			break
+		}
+		_ = vmConn.SetReadDeadline(time.Now().Add(nextWait))
+		readStart := time.Now()
 		n, err := vmConn.readSingleChunk(inBuf)
 		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(lastActive.Load(), 0)) < idleDur {
-				continue
+			if isNetTimeoutErr(err) && !user.IsDisabled() {
+				if isFastTimeout(time.Since(readStart), nextWait) {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						break
+					}
+				} else {
+					fastTimeouts = 0
+				}
+				if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
+					nextWait = rem
+					continue
+				}
 			}
 			break
 		}
+		fastTimeouts = 0
+		nextWait = idleDur
 		if n == 0 {
 			continue
 		}
-		lastActive.Store(time.Now().Unix())
+		lastActive.Store(time.Now().UnixNano())
 		if ul := user.EffectiveLimiter(); ul != nil {
 			ul.Wait(n)
 		}

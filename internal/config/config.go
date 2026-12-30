@@ -1065,8 +1065,8 @@ log_level=info
 # ==================== CPU & 内存深度优化配置 ====================
 enable_zero_copy=true
 mem_limit_mb=0
-# 均衡模式默认 200（降低单核 GC 频率；极小内存 VPS 可改为 100）
-gc_percent=200
+# 留空/注释时自动跟随 v2ray_reduce_memory（true=75，false=100）；如需自定义可取消注释
+# gc_percent=100
 conn_idle_sec=120
 udp_idle_sec=60
 `

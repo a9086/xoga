@@ -189,33 +189,31 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 	var mu sync.Mutex
 	sessions := make(map[uint64]*ss22Session) // client session ID -> state
 	nats := make(map[ss22NATKey]*ss22NAT)
-	userBlocks := make(map[string]cipher.Block)
 	workers := make(chan struct{}, 1024) // bound on concurrently active session workers
+	stopCh := make(chan struct{})
+	var workerWG sync.WaitGroup
 	lastSweep := time.Now()
 
 	defer func() {
+		close(stopCh)
+		workerWG.Wait()
 		mu.Lock()
 		for _, n := range nats {
 			_ = n.natConn.Close()
 		}
 		nats = nil
+		sessions = nil
 		mu.Unlock()
 	}()
 
-	blockFor := func(mk []byte) cipher.Block {
-		mu.Lock()
-		defer mu.Unlock()
-		if b, ok := userBlocks[string(mk)]; ok {
-			return b
+	userBlockOf := func(u *SSUserEntry) cipher.Block {
+		if u.UserBlock != nil {
+			return u.UserBlock
 		}
-		b, err := aes.NewCipher(mk)
+		b, err := aes.NewCipher(u.MasterKey)
 		if err != nil {
 			return nil
 		}
-		if len(userBlocks) > 65536 {
-			userBlocks = make(map[string]cipher.Block)
-		}
-		userBlocks[string(mk)] = b
 		return b
 	}
 
@@ -244,19 +242,34 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 			}
 			mu.Unlock()
 		}()
+		nextWait := idle
+		var fastTimeouts int
 		for {
 			if n.sess.user.IsDisabled() {
 				return
 			}
-			_ = n.natConn.SetReadDeadline(time.Now().Add(idle))
+			_ = n.natConn.SetReadDeadline(time.Now().Add(nextWait))
+			readStart := time.Now()
 			nr, raddr, rbuf, bp, err := relay.ReadPacketZeroIdle(n.natConn)
 			if err != nil {
-				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, n.sess.lastSeen.Load())) < idle {
-					continue
+				if isNetTimeoutErr(err) && !n.sess.user.IsDisabled() {
+					if isFastTimeout(time.Since(readStart), nextWait) {
+						fastTimeouts++
+						if fastTimeouts >= 2 {
+							return
+						}
+					} else {
+						fastTimeouts = 0
+					}
+					if rem, ok := remainingIdleWait(&n.sess.lastSeen, idle); ok {
+						nextWait = rem
+						continue
+					}
 				}
 				return
 			}
+			fastTimeouts = 0
+			nextWait = idle
 			ua, ok := raddr.(*net.UDPAddr)
 			if !ok || ua.IP == nil {
 				bufpool.Put(bp)
@@ -370,146 +383,36 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 		_, _ = n.natConn.WriteTo(payload, dst)
 	}
 
-	bp := bufpool.Get(bufpool.MaxUDPSize)
-	buf := *bp
-	defer bufpool.Put(bp)
-	var hdr, eih [16]byte
-
-	for {
-		nr, clientAddr, err := pc.ReadFrom(buf)
-		if err != nil {
+	enqueueDecoded := func(clientAddr net.Addr, clientIP netip.Addr, sess *ss22Session, plain []byte) {
+		if sess == nil || sess.user == nil || sess.user.IsDisabled() {
 			return
 		}
-		sweep()
-		idx := s.userIdx.Load()
-		if idx == nil || len(idx.SSUsers) == 0 {
-			continue
-		}
-		pkt := buf[:nr]
-		body := pkt[16:]
-		multi := len(s.ssPSK) > 0 && s.ssPSKBlk != nil
-		if multi {
-			body = pkt[32:]
-		}
-		if len(body) < 16+1+8+2 || nr < 32 {
-			continue
-		}
-
-		// Identify user + session.
-		var sess *ss22Session
-		var cand []*SSUserEntry
-		if multi {
-			s.ssPSKBlk.Decrypt(hdr[:], pkt[:16])
-			s.ssPSKBlk.Decrypt(eih[:], pkt[16:32])
-			for i := range eih {
-				eih[i] ^= hdr[i]
-			}
-			if e := idx.SSEIHMap[eih]; e != nil {
-				cand = []*SSUserEntry{e}
-			}
-		} else {
-			cand = make([]*SSUserEntry, 0, len(idx.SSUsers))
-			for i := range idx.SSUsers {
-				cand = append(cand, &idx.SSUsers[i])
-			}
-		}
-
-		var plain []byte
-		for _, u := range cand {
-			blk := blockFor(u.MasterKey)
-			if blk == nil {
-				continue
-			}
-			// The separate header is encrypted with the first PSK in the chain: the server's
-			// iPSK in multi-user (EIH) mode, already decrypted into hdr above.
-			var h [16]byte
-			if multi {
-				h = hdr
-			} else {
-				blk.Decrypt(h[:], pkt[:16])
-			}
-			sid := binary.BigEndian.Uint64(h[0:8])
-			pid := binary.BigEndian.Uint64(h[8:16])
-
-			mu.Lock()
-			st := sessions[sid]
-			mu.Unlock()
-			var aead cipher.AEAD
-			if st != nil && bytes.Equal(st.masterKey, u.MasterKey) && st.user == u.User {
-				aead = st.clientAEAD
-			} else {
-				var key [32]byte
-				deriveSSSubkey(cs, u.MasterKey, h[0:8], key[:cs.keySize])
-				if aead, err = cs.makeAEAD(key[:cs.keySize]); err != nil {
-					continue
-				}
-				st = nil
-			}
-			if st != nil && !st.window.check(pid) {
-				break // replay
-			}
-			var nonce [12]byte
-			copy(nonce[:], h[4:16])
-			dec, oerr := aead.Open(nil, nonce[:], body, nil)
-			if oerr != nil {
-				continue
-			}
-			if st == nil {
-				mu.Lock()
-				if len(sessions) >= ss22MaxSessions {
-					mu.Unlock()
-					break
-				}
-				mu.Unlock()
-				ns, nerr := newSS22Session(cs, u.User, u.MasterKey, blk, sid, aead)
-				if nerr != nil {
-					break
-				}
-				mu.Lock()
-				if cur := sessions[sid]; cur != nil && cur.user == u.User && bytes.Equal(cur.masterKey, u.MasterKey) {
-					ns = cur
-				} else {
-					sessions[sid] = ns
-				}
-				mu.Unlock()
-				st = ns
-			}
-			if !st.window.check(pid) {
-				break
-			}
-			st.window.add(pid)
-			st.lastSeen.Store(time.Now().UnixNano())
-			sess = st
-			plain = dec
-			break
-		}
-		if sess == nil || sess.user.IsDisabled() {
-			continue
-		}
-
 		// type | timestamp | padLen | padding | SOCKS addr | payload
 		if len(plain) < 1+8+2 || plain[0] != ss22HeaderTypeClient {
-			continue
+			return
 		}
 		ts := int64(binary.BigEndian.Uint64(plain[1:9]))
 		if math.Abs(float64(time.Now().Unix()-ts)) > ss22MaxTimeDiff {
-			continue
+			return
 		}
 		padLen := int(binary.BigEndian.Uint16(plain[9:11]))
 		rest := plain[11:]
 		if padLen > len(rest) {
-			continue
+			return
 		}
 		pr := bytes.NewReader(rest[padLen:])
 		host, port, perr := parseSOCKS5Addr(pr)
 		if perr != nil {
-			continue
+			return
 		}
 		payload := rest[len(rest)-pr.Len():]
-		clientIP := relay.ExtractClientIP(clientAddr)
 
 		job := ss22Pkt{clientAddr: clientAddr, clientIP: clientIP, host: host, port: port, payload: payload}
 		mu.Lock()
+		if sessions == nil {
+			mu.Unlock()
+			return
+		}
 		q := sess.queue
 		startWorker := false
 		if q == nil {
@@ -518,6 +421,7 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 				q = make(chan ss22Pkt, ss22QueueLen)
 				sess.queue = q
 				startWorker = true
+				workerWG.Add(1)
 			default:
 			}
 		}
@@ -530,11 +434,16 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 		mu.Unlock()
 		if startWorker {
 			go func(st *ss22Session, q chan ss22Pkt) {
-				defer func() { <-workers }()
+				defer func() {
+					<-workers
+					workerWG.Done()
+				}()
 				timer := time.NewTimer(idle)
 				defer timer.Stop()
 				for {
 					select {
+					case <-stopCh:
+						return
 					case p := <-q:
 						dispatch(p.clientAddr, p.clientIP, st, p.host, p.port, p.payload)
 						if !timer.Stop() {
@@ -558,5 +467,307 @@ func (s *Server) serveSS2022UDP(pc net.PacketConn) {
 				}
 			}(sess, q)
 		}
+	}
+
+	// tryAuthUser attempts to authenticate one SS-2022 UDP packet against candidate u.
+	// Returns (sess, plain, stopOrHandled): stopOrHandled is true on auth match OR replay drop.
+	tryAuthUser := func(u *SSUserEntry, rawHdr []byte, preDecHdr [16]byte, hasPreDecHdr bool, body []byte) (*ss22Session, []byte, bool) {
+		blk := userBlockOf(u)
+		if blk == nil {
+			return nil, nil, false
+		}
+		var h [16]byte
+		if hasPreDecHdr {
+			h = preDecHdr
+		} else {
+			blk.Decrypt(h[:], rawHdr)
+		}
+		sid := binary.BigEndian.Uint64(h[0:8])
+		pid := binary.BigEndian.Uint64(h[8:16])
+
+		mu.Lock()
+		if sessions == nil {
+			mu.Unlock()
+			return nil, nil, true
+		}
+		st := sessions[sid]
+		mu.Unlock()
+
+		var aead cipher.AEAD
+		if st != nil && bytes.Equal(st.masterKey, u.MasterKey) && st.user == u.User {
+			aead = st.clientAEAD
+		} else {
+			var key [32]byte
+			deriveSSSubkey(cs, u.MasterKey, h[0:8], key[:cs.keySize])
+			var aerr error
+			if aead, aerr = cs.makeAEAD(key[:cs.keySize]); aerr != nil {
+				return nil, nil, false
+			}
+			st = nil
+		}
+		if st != nil && !st.window.check(pid) {
+			return nil, nil, true // replay on established session: drop without banning IP
+		}
+		var nonce [12]byte
+		copy(nonce[:], h[4:16])
+		dec, oerr := aead.Open(nil, nonce[:], body, nil)
+		if oerr != nil {
+			return nil, nil, false
+		}
+		if st == nil {
+			mu.Lock()
+			if sessions == nil || len(sessions) >= ss22MaxSessions {
+				mu.Unlock()
+				return nil, nil, true
+			}
+			mu.Unlock()
+			ns, nerr := newSS22Session(cs, u.User, u.MasterKey, blk, sid, aead)
+			if nerr != nil {
+				return nil, nil, true
+			}
+			mu.Lock()
+			if sessions == nil {
+				mu.Unlock()
+				return nil, nil, true
+			}
+			if cur := sessions[sid]; cur != nil && cur.user == u.User && bytes.Equal(cur.masterKey, u.MasterKey) {
+				ns = cur
+			} else {
+				sessions[sid] = ns
+			}
+			mu.Unlock()
+			st = ns
+		}
+		if !st.window.check(pid) {
+			return nil, nil, true
+		}
+		st.window.add(pid)
+		st.lastSeen.Store(time.Now().UnixNano())
+		return st, dec, true
+	}
+
+	bp := bufpool.Get(bufpool.MaxUDPSize)
+	buf := *bp
+	defer bufpool.Put(bp)
+	var hdr, eih [16]byte
+
+	for {
+		nr, clientAddr, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		sweep()
+		if nr < 32 {
+			continue
+		}
+		clientIP := relay.ExtractClientIP(clientAddr)
+		if s.isBannedIP(clientIP) {
+			continue
+		}
+		idx := s.userIdx.Load()
+		if idx == nil || len(idx.SSUsers) == 0 {
+			continue
+		}
+		pkt := buf[:nr]
+		multi := len(s.ssPSK) > 0 && s.ssPSKBlk != nil
+		body := pkt[16:]
+		if multi {
+			body = pkt[32:]
+		}
+		if len(body) < 16+1+8+2 {
+			continue
+		}
+
+		// Multi-user EIH mode: O(1) identity lookup with zero allocations.
+		if multi {
+			s.ssPSKBlk.Decrypt(hdr[:], pkt[:16])
+			s.ssPSKBlk.Decrypt(eih[:], pkt[16:32])
+			for i := range eih {
+				eih[i] ^= hdr[i]
+			}
+			e := idx.SSEIHMap[eih]
+			if e == nil {
+				s.noteAuthFailureIP(clientIP)
+				continue
+			}
+			sess, plain, handled := tryAuthUser(e, pkt[:16], hdr, true, body)
+			if !handled {
+				s.noteAuthFailureIP(clientIP)
+				continue
+			}
+			if sess != nil {
+				enqueueDecoded(clientAddr, clientIP, sess, plain)
+			}
+			continue
+		}
+
+		// Non-EIH mode (no server_key): O(1) ipHints + top L1 HotRing inline fast path,
+		// with bounded rate-limited worker offload for cold full-table scans.
+		var zeroHdr [16]byte
+		hintTested := -1
+		var inlineHot [udpInlineHotSlots]int
+		inlineHotN := 0
+		wasInlineTested := func(uIdx int) bool {
+			if uIdx == hintTested {
+				return true
+			}
+			for k := 0; k < inlineHotN; k++ {
+				if inlineHot[k] == uIdx {
+					return true
+				}
+			}
+			return false
+		}
+
+		var sess *ss22Session
+		var plain []byte
+		handled := false
+
+		if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
+			hintTested = hintIdx
+			sess, plain, handled = tryAuthUser(&idx.SSUsers[hintIdx], pkt[:16], zeroHdr, false, body)
+		}
+		if !handled {
+			for slot := 0; slot < udpInlineHotSlots; slot++ {
+				enc := int(idx.HotRing.slots[slot].Load())
+				if enc == 0 {
+					break
+				}
+				uIdx := enc - 1
+				if uIdx < 0 || uIdx >= len(idx.SSUsers) || wasInlineTested(uIdx) {
+					continue
+				}
+				inlineHot[inlineHotN] = uIdx
+				inlineHotN++
+				sess, plain, handled = tryAuthUser(&idx.SSUsers[uIdx], pkt[:16], zeroHdr, false, body)
+				if handled {
+					if sess != nil {
+						s.ipHints.Store(clientIP, uIdx)
+						idx.HotRing.Touch(slot)
+					}
+					break
+				}
+			}
+		}
+		if handled {
+			if sess != nil {
+				enqueueDecoded(clientAddr, clientIP, sess, plain)
+			}
+			continue
+		}
+
+		if len(idx.SSUsers) <= udpInlineHotSlots {
+			for i := range idx.SSUsers {
+				if wasInlineTested(i) {
+					continue
+				}
+				sess, plain, handled = tryAuthUser(&idx.SSUsers[i], pkt[:16], zeroHdr, false, body)
+				if handled {
+					if sess != nil {
+						s.ipHints.Store(clientIP, i)
+						idx.HotRing.Promote(i)
+					}
+					break
+				}
+			}
+			if !handled {
+				s.noteAuthFailureIP(clientIP)
+				continue
+			}
+			if sess != nil {
+				enqueueDecoded(clientAddr, clientIP, sess, plain)
+			}
+			continue
+		}
+
+		if !s.udpColdScan.Acquire() {
+			s.noteAuthFailureIP(clientIP)
+			continue
+		}
+		pktBp := bufpool.Get(nr)
+		pktCopy := (*pktBp)[:nr]
+		copy(pktCopy, pkt)
+		testedHint := hintTested
+		testedHot := inlineHot
+		testedHotN := inlineHotN
+		snapIdx := idx
+
+		workerWG.Add(1)
+		go func(ca net.Addr, cip netip.Addr, rawPkt []byte, rawBp *[]byte) {
+			matched := false
+			defer func() {
+				bufpool.Put(rawBp)
+				s.udpColdScan.Release(matched)
+				workerWG.Done()
+			}()
+
+			var tested [256]uint64
+			markT := func(uIdx int) {
+				if uIdx >= 0 && uIdx < 256*64 {
+					tested[uIdx>>6] |= uint64(1) << (uint(uIdx) & 63)
+				}
+			}
+			wasT := func(uIdx int) bool {
+				if uIdx >= 0 && uIdx < 256*64 {
+					return (tested[uIdx>>6] & (uint64(1) << (uint(uIdx) & 63))) != 0
+				}
+				return false
+			}
+			if testedHint >= 0 {
+				markT(testedHint)
+			}
+			for k := 0; k < testedHotN; k++ {
+				markT(testedHot[k])
+			}
+
+			wBody := rawPkt[16:]
+			var wSess *ss22Session
+			var wPlain []byte
+			wHandled := false
+
+			for slot := udpInlineHotSlots; slot < hotRingSize; slot++ {
+				enc := int(snapIdx.HotRing.slots[slot].Load())
+				if enc == 0 {
+					break
+				}
+				uIdx := enc - 1
+				if uIdx < 0 || uIdx >= len(snapIdx.SSUsers) || wasT(uIdx) {
+					continue
+				}
+				markT(uIdx)
+				wSess, wPlain, wHandled = tryAuthUser(&snapIdx.SSUsers[uIdx], rawPkt[:16], zeroHdr, false, wBody)
+				if wHandled {
+					matched = true
+					if wSess != nil {
+						s.ipHints.Store(cip, uIdx)
+						snapIdx.HotRing.Touch(slot)
+					}
+					break
+				}
+			}
+			if !wHandled {
+				for i := range snapIdx.SSUsers {
+					if wasT(i) {
+						continue
+					}
+					wSess, wPlain, wHandled = tryAuthUser(&snapIdx.SSUsers[i], rawPkt[:16], zeroHdr, false, wBody)
+					if wHandled {
+						matched = true
+						if wSess != nil {
+							s.ipHints.Store(cip, i)
+							snapIdx.HotRing.Promote(i)
+						}
+						break
+					}
+				}
+			}
+			if !wHandled {
+				s.noteAuthFailureIP(cip)
+				return
+			}
+			if wSess != nil {
+				enqueueDecoded(ca, cip, wSess, wPlain)
+			}
+		}(clientAddr, clientIP, pktCopy, pktBp)
 	}
 }

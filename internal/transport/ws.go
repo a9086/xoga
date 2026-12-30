@@ -9,7 +9,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -418,6 +420,61 @@ func selectForwardedClientIP(cfIP, xRealIP string, xffTokens []string, peerAddr 
 		}
 	}
 	return nil
+}
+
+// ResolveHTTPClientAddr resolves the real client address for an HTTP/1.1 or HTTP/2 request
+// (XHTTP, gRPC, NaiveProxy) using the exact same trusted-proxy and anti-spoofing header rules
+// as WebSocket/HTTPUpgrade. Untrusted public peers always keep their direct TCP peer address.
+func ResolveHTTPClientAddr(
+	peerAddr net.Addr,
+	remoteAddrStr string,
+	headers http.Header,
+	trustAllForwarded bool,
+	trustedCIDRs []netip.Prefix,
+	mode ForwardedIPHeaderMode,
+) net.Addr {
+	baseAddr := peerAddr
+	if baseAddr == nil && remoteAddrStr != "" {
+		if host, portStr, err := net.SplitHostPort(remoteAddrStr); err == nil {
+			if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+				port, _ := strconv.Atoi(portStr)
+				baseAddr = &net.TCPAddr{IP: ip, Port: port}
+			}
+		} else if ip := net.ParseIP(strings.Trim(remoteAddrStr, "[]")); ip != nil {
+			baseAddr = &net.TCPAddr{IP: ip}
+		}
+	}
+	if baseAddr == nil {
+		baseAddr = &net.TCPAddr{}
+	}
+	if len(headers) == 0 {
+		return baseAddr
+	}
+	if !trustAllForwarded && !isTrustedProxyPeer(baseAddr, trustedCIDRs) {
+		return baseAddr
+	}
+	effMode := ForwardedIPHeaderAuto
+	if mode != "" {
+		effMode, _ = ParseForwardedIPHeaderMode(string(mode))
+	}
+	cfIP := strings.TrimSpace(headers.Get("Cf-Connecting-Ip"))
+	xRealIP := strings.TrimSpace(headers.Get("X-Real-Ip"))
+	var xffTokens []string
+	for _, v := range headers.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(v, ",") {
+			if tok := strings.TrimSpace(part); tok != "" {
+				xffTokens = append(xffTokens, tok)
+			}
+		}
+	}
+	if ip := selectForwardedClientIP(cfIP, xRealIP, xffTokens, baseAddr, trustedCIDRs, trustAllForwarded, effMode); ip != nil {
+		port := 0
+		if ta, ok := baseAddr.(*net.TCPAddr); ok {
+			port = ta.Port
+		}
+		return &net.TCPAddr{IP: ip, Port: port}
+	}
+	return baseAddr
 }
 
 // AcceptWebSocket performs a zero-dependency RFC 6455 HTTP Upgrade handshake, supports

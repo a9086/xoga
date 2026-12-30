@@ -43,8 +43,9 @@ import (
 // so incoming connections perform zero key-derivation work when unchanged.
 type SSUserEntry struct {
 	User      *stats.UserEntry
-	MasterKey []byte   // derived via EVP_BytesToKey (AEAD) or base64/BLAKE3 (SS2022)
-	EIHHash   [16]byte // BLAKE3::hash(userKey)[:16] for SS2022 EIH (SIP022)
+	MasterKey []byte       // derived via EVP_BytesToKey (AEAD) or base64/BLAKE3 (SS2022)
+	EIHHash   [16]byte     // BLAKE3::hash(userKey)[:16] for SS2022 EIH (SIP022)
+	UserBlock cipher.Block // precomputed AES block cipher for SS2022 UDP header encryption/decryption
 }
 
 // VMessUserEntry precomputes VMess cmdKey (`MD5(UUID + magic)`) and AuthID AES-128 block cipher
@@ -70,6 +71,7 @@ type UserIndex struct {
 	VMessUsers  []VMessUserEntry
 	VMessBlocks []cipher.Block   // compact 16B/user parallel slice for L1/L2 cache-friendly AuthID scan
 	VMessByUUID map[[16]byte]int // pointer-free O(1) UUID -> VMessUsers slice index for per-node legacy membership check
+	HotRing     hotUserRing      // snapshot-scoped active user index cache (eliminates cross-snapshot remap races)
 }
 
 func (idx *UserIndex) LookupPassword(cred string) *stats.UserEntry {
@@ -221,10 +223,15 @@ func buildUserIndexInternal(proto, cipherName string, users []*stats.UserEntry, 
 			}
 			var eih [16]byte
 			blake3Hash("shadowsocks 2022 identity subkey", mk, eih[:])
+			var uBlk cipher.Block
+			if ssIs2022 && (len(mk) == 16 || len(mk) == 24 || len(mk) == 32) {
+				uBlk, _ = aes.NewCipher(mk)
+			}
 			entry := SSUserEntry{
 				User:      u,
 				MasterKey: mk,
 				EIHHash:   eih,
+				UserBlock: uBlk,
 			}
 			idx.SSUsers = append(idx.SSUsers, entry)
 		}
@@ -304,10 +311,10 @@ type Server struct {
 	trustedProxyCIDRs []netip.Prefix
 	forwardedIPHeader transport.ForwardedIPHeaderMode
 
-	ipHints  ipHintCache
-	hotRing  hotUserRing
-	replay   replayFilter
-	authBans authBanList
+	ipHints     ipHintCache
+	udpColdScan udpColdScanLimiter
+	replay      replayFilter
+	authBans    authBanList
 
 	hy2MasqOnce    sync.Once
 	hy2MasqHandler http.Handler
@@ -454,20 +461,20 @@ func (s *Server) SSKeySize() int {
 }
 
 func (s *Server) UpdateUsers(idx *UserIndex) {
-	oldIdx := s.userIdx.Swap(idx)
-	s.remapHotRing(oldIdx, idx)
+	oldIdx := s.userIdx.Load()
+	remapHotRingInto(oldIdx, idx)
+	s.userIdx.Store(idx)
 	s.legacy.sync(idx)
 	s.syncTUICUsers(idx)
 	s.syncMieruUsers(idx)
 	s.syncSSRUsers(idx)
 }
 
-func (s *Server) remapHotRing(oldIdx, newIdx *UserIndex) {
-	if oldIdx == nil || newIdx == nil {
-		s.hotRing.Reset()
+func remapHotRingInto(oldIdx, newIdx *UserIndex) {
+	if oldIdx == nil || newIdx == nil || oldIdx == newIdx {
 		return
 	}
-	if s.hotRing.slots[0].Load() == 0 {
+	if oldIdx.HotRing.slots[0].Load() == 0 {
 		return
 	}
 
@@ -484,7 +491,7 @@ func (s *Server) remapHotRing(oldIdx, newIdx *UserIndex) {
 			}
 		}
 		for slot := 0; slot < hotRingSize; slot++ {
-			enc := int(s.hotRing.slots[slot].Load())
+			enc := int(oldIdx.HotRing.slots[slot].Load())
 			if enc == 0 {
 				break
 			}
@@ -512,7 +519,7 @@ func (s *Server) remapHotRing(oldIdx, newIdx *UserIndex) {
 			}
 		}
 		for slot := 0; slot < hotRingSize; slot++ {
-			enc := int(s.hotRing.slots[slot].Load())
+			enc := int(oldIdx.HotRing.slots[slot].Load())
 			if enc == 0 {
 				break
 			}
@@ -533,18 +540,14 @@ func (s *Server) remapHotRing(oldIdx, newIdx *UserIndex) {
 			}
 		}
 	default:
-		s.hotRing.Reset()
 		return
 	}
 
 	for i := 0; i < outN; i++ {
-		s.hotRing.slots[i].Store(remapped[i])
+		newIdx.HotRing.slots[i].Store(remapped[i])
 	}
-	for i := outN; i < hotRingSize; i++ {
-		if s.hotRing.slots[i].Load() == 0 {
-			break
-		}
-		s.hotRing.slots[i].Store(0)
+	if outN > 0 {
+		newIdx.HotRing.cursor.Store(uint32(outN - 1))
 	}
 }
 
@@ -640,6 +643,10 @@ func (s *Server) Start() error {
 		if err != nil {
 			logger.Warnf("Shadowsocks UDP listen %s failed (TCP still active): %v", addr, err)
 		} else {
+			if uc, ok := udpConn.(*net.UDPConn); ok {
+				_ = uc.SetReadBuffer(4 << 20)
+				_ = uc.SetWriteBuffer(4 << 20)
+			}
 			s.udpConn = udpConn
 			s.wg.Add(1)
 			go s.serveShadowsocksUDP(udpConn)
@@ -846,6 +853,49 @@ func (s *Server) peekInitialPayloadWithTimeout(clientConn net.Conn, wait time.Du
 	return out, nil
 }
 
+func (s *Server) resolveHTTPClientAddr(outer net.Conn, r *http.Request) net.Addr {
+	var peerAddr net.Addr
+	if outer != nil {
+		peerAddr = outer.RemoteAddr()
+	}
+	remoteStr := ""
+	var hdr http.Header
+	if r != nil {
+		remoteStr = r.RemoteAddr
+		hdr = r.Header
+	}
+	return transport.ResolveHTTPClientAddr(
+		peerAddr,
+		remoteStr,
+		hdr,
+		s.cfg.TrustForwardedIP,
+		s.trustedProxyCIDRs,
+		s.forwardedIPHeader,
+	)
+}
+
+func isNetTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func isFastTimeout(elapsed, budget time.Duration) bool {
+	if budget <= 0 {
+		return true
+	}
+	minWait := min(budget/4, 25*time.Millisecond)
+	if minWait <= 0 {
+		minWait = time.Millisecond
+	}
+	return elapsed < minWait
+}
+
 func remainingIdleWait(lastActive *atomic.Int64, idleDur time.Duration) (time.Duration, bool) {
 	if lastActive == nil || idleDur <= 0 {
 		return 0, false
@@ -866,23 +916,35 @@ func remainingIdleWait(lastActive *atomic.Int64, idleDur time.Duration) (time.Du
 func readFullActive(conn net.Conn, r io.Reader, buf []byte, idleDur time.Duration, lastActive *atomic.Int64, isDisabled func() bool) error {
 	off := 0
 	nextWait := idleDur
+	var fastTimeouts int
 	for off < len(buf) {
 		if isDisabled != nil && isDisabled() {
 			return stats.ErrUserDisabled
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(nextWait))
+		readStart := time.Now()
 		n, err := r.Read(buf[off:])
 		off += n
-		if n > 0 && lastActive != nil {
-			lastActive.Store(time.Now().UnixNano())
-			nextWait = idleDur
+		if n > 0 {
+			fastTimeouts = 0
+			if lastActive != nil {
+				lastActive.Store(time.Now().UnixNano())
+				nextWait = idleDur
+			}
 		}
 		if off >= len(buf) {
 			return nil
 		}
 		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && (isDisabled == nil || !isDisabled()) {
+			if isNetTimeoutErr(err) && (isDisabled == nil || !isDisabled()) {
+				if n == 0 && isFastTimeout(time.Since(readStart), nextWait) {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						return err
+					}
+				} else {
+					fastTimeouts = 0
+				}
 				if rem, ok := remainingIdleWait(lastActive, idleDur); ok {
 					nextWait = rem
 					continue
@@ -958,6 +1020,7 @@ func (s *Server) connectAndRelay(clientConn net.Conn, user *stats.UserEntry, des
 		return
 	}
 	defer user.ReleaseSession(connID)
+	markStreamAuthenticated(clientConn)
 
 	if uot, v2 := isUoTTarget(destHost); uot {
 		var c net.Conn = clientConn

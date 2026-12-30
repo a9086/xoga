@@ -228,7 +228,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	// L1-cached active hot-user ring: crucial when multiple users arrive through a shared exit/relay IP.
 	if matchedUser == nil {
 		for slot := 0; slot < hotRingSize; slot++ {
-			enc := int(s.hotRing.slots[slot].Load())
+			enc := int(idx.HotRing.slots[slot].Load())
 			if enc == 0 {
 				break
 			}
@@ -239,7 +239,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 			markTested(uIdx)
 			if tryUser(uIdx) {
 				s.ipHints.Store(clientIP, uIdx)
-				s.hotRing.Touch(slot)
+				idx.HotRing.Touch(slot)
 				break
 			}
 		}
@@ -263,7 +263,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 		})
 		if i >= 0 && tryUser(i) {
 			s.ipHints.Store(clientIP, i)
-			s.hotRing.Promote(i)
+			idx.HotRing.Promote(i)
 		}
 	}
 	// AEAD spec: payload length is at most 0x3FFF; the top two bits must be zero (reject, don't mask).
@@ -422,7 +422,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 		}
 		if matchedUser == nil {
 			for slot := 0; slot < hotRingSize; slot++ {
-				enc := int(s.hotRing.slots[slot].Load())
+				enc := int(idx.HotRing.slots[slot].Load())
 				if enc == 0 {
 					break
 				}
@@ -433,7 +433,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 				markTested(uIdx)
 				if tryUser(uIdx) {
 					s.ipHints.Store(clientIP, uIdx)
-					s.hotRing.Touch(slot)
+					idx.HotRing.Touch(slot)
 					break
 				}
 			}
@@ -456,7 +456,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 			})
 			if i >= 0 && tryUser(i) {
 				s.ipHints.Store(clientIP, i)
-				s.hotRing.Promote(i)
+				idx.HotRing.Promote(i)
 			}
 		}
 		if matchedUser == nil {
@@ -549,8 +549,9 @@ type ssAEADStreamConn struct {
 	readMu          sync.Mutex
 	readAEAD        cipher.AEAD
 	readNonce       [12]byte
-	leftover        []byte
-	rxBuf           *[]byte // pooled ciphertext read-ahead slab; released to bufpool whenever drained
+	rxBuf           *[]byte // pooled ciphertext+in-place plaintext slab; released to bufpool whenever drained
+	plainOff        int
+	plainEnd        int
 	rxOff           int
 	rxEnd           int
 	rxEOF           bool
@@ -562,6 +563,10 @@ type ssAEADStreamConn struct {
 	writeBroken bool
 }
 
+func (c *ssAEADStreamConn) NetConn() net.Conn {
+	return c.Conn
+}
+
 func (c *ssAEADStreamConn) CanHalfCloseWrite() bool {
 	return false
 }
@@ -570,9 +575,11 @@ func (c *ssAEADStreamConn) releaseRxBufLocked() {
 	if c.rxBuf != nil {
 		bufpool.Put(c.rxBuf)
 		c.rxBuf = nil
-		c.rxOff = 0
-		c.rxEnd = 0
 	}
+	c.plainOff = 0
+	c.plainEnd = 0
+	c.rxOff = 0
+	c.rxEnd = 0
 }
 
 func (c *ssAEADStreamConn) releasePendingBuf() {
@@ -668,11 +675,15 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	if len(c.leftover) > 0 {
-		n := copy(p, c.leftover)
-		c.leftover = c.leftover[n:]
-		if len(c.leftover) == 0 {
-			c.leftover = nil
+	if c.plainOff < c.plainEnd && c.rxBuf != nil {
+		n := copy(p, (*c.rxBuf)[c.plainOff:c.plainEnd])
+		c.plainOff += n
+		if c.plainOff >= c.plainEnd {
+			c.plainOff = 0
+			c.plainEnd = 0
+			if c.rxOff == c.rxEnd && c.pendingChunkLen == 0 {
+				c.releaseRxBufLocked()
+			}
 		}
 		return n, nil
 	}
@@ -710,7 +721,8 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 	if err := c.ensureRxBytesLocked(needBody); err != nil {
 		return 0, err
 	}
-	enc := (*c.rxBuf)[c.rxOff : c.rxOff+needBody]
+	plainStart := c.rxOff
+	enc := (*c.rxBuf)[plainStart : plainStart+needBody]
 	c.rxOff += needBody
 	c.pendingChunkLen = 0
 
@@ -723,9 +735,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 
 	n := copy(p, plain)
 	if n < len(plain) {
-		c.leftover = append(c.leftover[:0], plain[n:]...)
-	}
-	if c.rxOff == c.rxEnd {
+		c.plainOff = plainStart + n
+		c.plainEnd = plainStart + len(plain)
+	} else if c.rxOff == c.rxEnd {
 		c.releaseRxBufLocked()
 	}
 	return n, nil
@@ -772,14 +784,23 @@ func (c *ssAEADStreamConn) Write(p []byte) (int, error) {
 			}
 			if c.is2022 {
 				// SS2022 response: ServerSalt + AEAD(Type=1 | TS(8) | ReqSalt | uint16(len(chunk))) + AEAD(chunk)
-				hdrPlain := make([]byte, 1+8+len(c.reqSalt)+2)
+				// Total max frame is 32 + 43 + 16 + 65535 + 16 = 65642 B <= bufpool.MaxFrameSize (65792 B).
+				var hdrArr [64]byte
+				hdrLen := 1 + 8 + len(c.reqSalt) + 2
+				var hdrPlain []byte
+				if hdrLen <= len(hdrArr) {
+					hdrPlain = hdrArr[:hdrLen]
+				} else {
+					hdrPlain = make([]byte, hdrLen)
+				}
 				hdrPlain[0] = 0x01
 				binary.BigEndian.PutUint64(hdrPlain[1:9], uint64(time.Now().Unix()))
 				copy(hdrPlain[9:], c.reqSalt)
 				binary.BigEndian.PutUint16(hdrPlain[9+len(c.reqSalt):], uint16(len(chunk)))
 
 				var initNonce [12]byte
-				out := make([]byte, 0, saltLen+len(hdrPlain)+16+len(chunk)+16)
+				bp := bufpool.Get(saltLen + hdrLen + 16 + len(chunk) + 16)
+				out := (*bp)[:0]
 				out = append(out, srvSalt[:saltLen]...)
 				out = aead.Seal(out, initNonce[:], hdrPlain, nil)
 				incNonce(&initNonce)
@@ -787,12 +808,14 @@ func (c *ssAEADStreamConn) Write(p []byte) (int, error) {
 				incNonce(&initNonce)
 
 				nw, err := c.Conn.Write(out)
+				outLen := len(out)
+				bufpool.Put(bp)
 				if nw == 0 && err != nil {
 					return totalWritten, err
 				}
 				c.writeAEAD = aead
 				c.writeNonce = initNonce
-				if nw < len(out) {
+				if nw < outLen {
 					c.writeBroken = true
 					if err == nil {
 						err = io.ErrShortWrite
@@ -878,8 +901,10 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 	var natMu sync.Mutex
 	sessions := make(map[ssUDPKey]*ssUDPSession)
 	asyncSem := make(chan struct{}, 32)
+	var workerWG sync.WaitGroup
 
 	defer func() {
+		workerWG.Wait()
 		natMu.Lock()
 		for _, sess := range sessions {
 			_ = sess.natConn.Close()
@@ -993,6 +1018,58 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		_, _ = sess.natConn.WriteTo(payload, dstUDP)
 	}
 
+	forwardDecryptedUDP := func(clientAddr net.Addr, clientIP netip.Addr, matchedUser *stats.UserEntry, matchedKey []byte, salt, plain []byte, inline bool) {
+		if matchedUser == nil || matchedUser.IsDisabled() {
+			return
+		}
+		// Reject replayed Shadowsocks UDP packets so attackers cannot amplify traffic or drain user quota!
+		if s.replay.CheckAndMark(salt) {
+			return
+		}
+		pr := bytes.NewReader(plain)
+		host, port, err := parseSOCKS5Addr(pr)
+		if err != nil || pr.Len() == 0 {
+			return
+		}
+		payload := plain[len(plain)-pr.Len():]
+		if !inline {
+			dispatchUDP(clientAddr, clientIP, matchedUser, matchedKey, host, port, payload)
+			return
+		}
+
+		// Fast inline path when destination is already an IP literal and matching NAT session exists;
+		// offload domain resolution / new session setup to bounded worker pool so slow DNS never stalls other users!
+		if ipAddr, isIP := netip.ParseAddr(host); isIP == nil && matchedUser.EffectiveLimiter() == nil && s.tracker.NodeLimiter.IsUnlimited() {
+			fastRoute := s.aclEng.Load().DecideForNode(s.cfg.NodeID, host, port, "", "")
+			if fastRoute.Action == acl.ActionBlock {
+				return
+			}
+			fastKey := ssUDPKey{clientAddr: clientAddr.String(), routeKey: udpRouteKey(fastRoute, ipAddr.Unmap().Is6())}
+			natMu.Lock()
+			_, hasSess := sessions[fastKey]
+			natMu.Unlock()
+			if hasSess {
+				dispatchUDP(clientAddr, clientIP, matchedUser, matchedKey, host, port, payload)
+				return
+			}
+		}
+
+		payCopy := make([]byte, len(payload))
+		copy(payCopy, payload)
+		select {
+		case asyncSem <- struct{}{}:
+			workerWG.Add(1)
+			go func(ca net.Addr, cip netip.Addr, u *stats.UserEntry, mk []byte, h string, p uint16, data []byte) {
+				defer func() {
+					<-asyncSem
+					workerWG.Done()
+				}()
+				dispatchUDP(ca, cip, u, mk, h, p, data)
+			}(clientAddr, clientIP, matchedUser, matchedKey, host, port, payCopy)
+		default:
+		}
+	}
+
 	for {
 		n, clientAddr, err := pc.ReadFrom(buf)
 		if err != nil {
@@ -1005,129 +1082,241 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		if s.isBannedIP(clientIP) {
 			continue
 		}
-		salt := buf[:cs.saltSize]
-		ct := buf[cs.saltSize:n]
-
 		idx := s.userIdx.Load()
-		if idx == nil {
+		if idx == nil || len(idx.SSUsers) == 0 {
 			continue
 		}
 
+		salt := buf[:cs.saltSize]
+		ct := buf[cs.saltSize:n]
 		saltPrep := prepSSSalt(salt)
+
 		var matchedUser *stats.UserEntry
 		var matchedKey []byte
 		var plain []byte
 		var subkey [32]byte
+		hintTested := -1
+		var inlineHot [udpInlineHotSlots]int
+		inlineHotN := 0
 
-		var tested [256]uint64
-		markTested := func(uIdx int) {
-			if uIdx >= 0 && uIdx < 256*64 {
-				tested[uIdx>>6] |= uint64(1) << (uint(uIdx) & 63)
+		wasInlineTested := func(uIdx int) bool {
+			if uIdx == hintTested {
+				return true
 			}
-		}
-		wasTested := func(uIdx int) bool {
-			if uIdx >= 0 && uIdx < 256*64 {
-				return (tested[uIdx>>6] & (uint64(1) << (uint(uIdx) & 63))) != 0
+			for k := 0; k < inlineHotN; k++ {
+				if inlineHot[k] == uIdx {
+					return true
+				}
 			}
 			return false
 		}
-		tryUDPUser := func(uIdx int) bool {
+		tryUDPUser := func(uIdx int, dstPlain []byte) ([]byte, bool) {
 			u := &idx.SSUsers[uIdx]
 			saltPrep.hkdfSHA1(u.MasterKey, subkey[:cs.keySize])
 			aead, err := cs.makeAEAD(subkey[:cs.keySize])
 			if err != nil {
-				return false
+				return nil, false
 			}
-			dec, err := aead.Open(plainBuf[:0], zeroNonce[:], ct, nil)
+			dec, err := aead.Open(dstPlain[:0], zeroNonce[:], ct, nil)
 			if err != nil {
-				return false
+				return nil, false
 			}
 			matchedUser = u.User
 			matchedKey = u.MasterKey
-			plain = dec
-			return true
+			return dec, true
 		}
 
+		// 1. O(1) IP->User hint check (1 AEAD op for repeat active clients).
 		if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
-			markTested(hintIdx)
-			tryUDPUser(hintIdx)
+			hintTested = hintIdx
+			if dec, ok := tryUDPUser(hintIdx, plainBuf); ok {
+				plain = dec
+			}
 		}
+		// 2. Top L1 HotRing slots only (bounded to udpInlineHotSlots=8 so garbage floods never stall ReadFrom).
 		if matchedUser == nil {
-			for slot := 0; slot < hotRingSize; slot++ {
-				enc := int(s.hotRing.slots[slot].Load())
+			for slot := 0; slot < udpInlineHotSlots; slot++ {
+				enc := int(idx.HotRing.slots[slot].Load())
 				if enc == 0 {
 					break
 				}
 				uIdx := enc - 1
-				if uIdx < 0 || uIdx >= len(idx.SSUsers) || wasTested(uIdx) {
+				if uIdx < 0 || uIdx >= len(idx.SSUsers) || wasInlineTested(uIdx) {
 					continue
 				}
-				markTested(uIdx)
-				if tryUDPUser(uIdx) {
+				inlineHot[inlineHotN] = uIdx
+				inlineHotN++
+				if dec, ok := tryUDPUser(uIdx, plainBuf); ok {
+					plain = dec
 					s.ipHints.Store(clientIP, uIdx)
-					s.hotRing.Touch(slot)
+					idx.HotRing.Touch(slot)
 					break
 				}
 			}
 		}
-		if matchedUser == nil {
+		if matchedUser != nil {
+			forwardDecryptedUDP(clientAddr, clientIP, matchedUser, matchedKey, salt, plain, true)
+			continue
+		}
+
+		// 3. Tiny user tables (<= udpInlineHotSlots): finish the remaining handful inline without spawning.
+		if len(idx.SSUsers) <= udpInlineHotSlots {
 			for i := range idx.SSUsers {
-				if wasTested(i) {
+				if wasInlineTested(i) {
 					continue
 				}
-				if tryUDPUser(i) {
+				if dec, ok := tryUDPUser(i, plainBuf); ok {
+					plain = dec
 					s.ipHints.Store(clientIP, i)
-					s.hotRing.Promote(i)
+					idx.HotRing.Promote(i)
 					break
 				}
 			}
+			if matchedUser == nil {
+				s.noteAuthFailureIP(clientIP)
+				continue
+			}
+			forwardDecryptedUDP(clientAddr, clientIP, matchedUser, matchedKey, salt, plain, true)
+			continue
 		}
-		if matchedUser == nil {
+
+		// 4. Cold multi-user scan: offload to bounded rate-limited worker pool so spoofed/garbage UDP floods
+		// never block pc.ReadFrom or drop active users' packets from the kernel socket receive buffer.
+		if !s.udpColdScan.Acquire() {
 			s.noteAuthFailureIP(clientIP)
 			continue
 		}
-		if matchedUser.IsDisabled() {
-			continue
-		}
-		// Reject replayed Shadowsocks UDP packets so attackers cannot amplify traffic or drain user quota!
-		if s.replay.CheckAndMark(salt) {
-			continue
-		}
+		pktBp := bufpool.Get(n)
+		pktCopy := (*pktBp)[:n]
+		copy(pktCopy, buf[:n])
+		testedHint := hintTested
+		testedHot := inlineHot
+		testedHotN := inlineHotN
+		snapIdx := idx
+		sp := saltPrep
 
-		pr := bytes.NewReader(plain)
-		host, port, err := parseSOCKS5Addr(pr)
-		if err != nil || pr.Len() == 0 {
-			continue
-		}
-		payload := plain[len(plain)-pr.Len():]
+		workerWG.Add(1)
+		go func(ca net.Addr, cip netip.Addr, rawPkt []byte, rawBp *[]byte) {
+			matched := false
+			defer func() {
+				bufpool.Put(rawBp)
+				s.udpColdScan.Release(matched)
+				workerWG.Done()
+			}()
 
-		// Fast inline path when destination is already an IP literal and matching NAT session exists;
-		// offload domain resolution / new session setup to bounded worker pool so slow DNS never stalls other users!
-		if ipAddr, isIP := netip.ParseAddr(host); isIP == nil && matchedUser.EffectiveLimiter() == nil && s.tracker.NodeLimiter.IsUnlimited() {
-			fastRoute := s.aclEng.Load().DecideForNode(s.cfg.NodeID, host, port, "", "")
-			if fastRoute.Action == acl.ActionBlock {
-				continue
+			wPlainBp := bufpool.Get(len(rawPkt))
+			defer bufpool.Put(wPlainBp)
+			wPlainBuf := *wPlainBp
+
+			wSalt := rawPkt[:cs.saltSize]
+			wCT := rawPkt[cs.saltSize:]
+
+			var tested [256]uint64
+			markT := func(uIdx int) {
+				if uIdx >= 0 && uIdx < 256*64 {
+					tested[uIdx>>6] |= uint64(1) << (uint(uIdx) & 63)
+				}
 			}
-			fastKey := ssUDPKey{clientAddr: clientAddr.String(), routeKey: udpRouteKey(fastRoute, ipAddr.Unmap().Is6())}
-			natMu.Lock()
-			_, hasSess := sessions[fastKey]
-			natMu.Unlock()
-			if hasSess {
-				dispatchUDP(clientAddr, clientIP, matchedUser, matchedKey, host, port, payload)
-				continue
+			wasT := func(uIdx int) bool {
+				if uIdx >= 0 && uIdx < 256*64 {
+					return (tested[uIdx>>6] & (uint64(1) << (uint(uIdx) & 63))) != 0
+				}
+				return false
 			}
-		}
+			if testedHint >= 0 {
+				markT(testedHint)
+			}
+			for k := 0; k < testedHotN; k++ {
+				markT(testedHot[k])
+			}
 
-		payCopy := make([]byte, len(payload))
-		copy(payCopy, payload)
-		select {
-		case asyncSem <- struct{}{}:
-			go func(ca net.Addr, cip netip.Addr, u *stats.UserEntry, mk []byte, h string, p uint16, data []byte) {
-				defer func() { <-asyncSem }()
-				dispatchUDP(ca, cip, u, mk, h, p, data)
-			}(clientAddr, clientIP, matchedUser, matchedKey, host, port, payCopy)
-		default:
-		}
+			var sk [32]byte
+			var zn [12]byte
+			var wUser *stats.UserEntry
+			var wKey []byte
+			var wDec []byte
+
+			tryCold := func(uIdx int) bool {
+				u := &snapIdx.SSUsers[uIdx]
+				sp.hkdfSHA1(u.MasterKey, sk[:cs.keySize])
+				aead, err := cs.makeAEAD(sk[:cs.keySize])
+				if err != nil {
+					return false
+				}
+				dec, err := aead.Open(wPlainBuf[:0], zn[:], wCT, nil)
+				if err != nil {
+					return false
+				}
+				wUser = u.User
+				wKey = u.MasterKey
+				wDec = dec
+				return true
+			}
+
+			for slot := udpInlineHotSlots; slot < hotRingSize; slot++ {
+				enc := int(snapIdx.HotRing.slots[slot].Load())
+				if enc == 0 {
+					break
+				}
+				uIdx := enc - 1
+				if uIdx < 0 || uIdx >= len(snapIdx.SSUsers) || wasT(uIdx) {
+					continue
+				}
+				markT(uIdx)
+				if tryCold(uIdx) {
+					matched = true
+					s.ipHints.Store(cip, uIdx)
+					snapIdx.HotRing.Touch(slot)
+					break
+				}
+			}
+			if !matched {
+				workers := min(s.ssSearchWorkers(), 2)
+				// Authenticate against the first 32 bytes (or full packet when small) in parallelFind?
+				// AEAD tag covers the entire UDP datagram, so parallelFind tests full wCT into a local scratch slice
+				// only when workers > 1; for workers == 1 it runs directly into wPlainBuf with zero extra work!
+				if workers <= 1 {
+					for i := range snapIdx.SSUsers {
+						if wasT(i) {
+							continue
+						}
+						if tryCold(i) {
+							matched = true
+							s.ipHints.Store(cip, i)
+							snapIdx.HotRing.Promote(i)
+							break
+						}
+					}
+				} else {
+					found := parallelFind(len(snapIdx.SSUsers), workers, func(i int) bool {
+						if wasT(i) {
+							return false
+						}
+						var lsk [32]byte
+						var lzn [12]byte
+						sp.hkdfSHA1(snapIdx.SSUsers[i].MasterKey, lsk[:cs.keySize])
+						aead, err := cs.makeAEAD(lsk[:cs.keySize])
+						if err != nil {
+							return false
+						}
+						lbp := bufpool.Get(len(wCT))
+						_, oerr := aead.Open((*lbp)[:0], lzn[:], wCT, nil)
+						bufpool.Put(lbp)
+						return oerr == nil
+					})
+					if found >= 0 && tryCold(found) {
+						matched = true
+						s.ipHints.Store(cip, found)
+						snapIdx.HotRing.Promote(found)
+					}
+				}
+			}
+			if !matched {
+				s.noteAuthFailureIP(cip)
+				return
+			}
+			forwardDecryptedUDP(ca, cip, wUser, wKey, wSalt, wDec, false)
+		}(clientAddr, clientIP, pktCopy, pktBp)
 	}
 }
 
@@ -1155,19 +1344,34 @@ func (s *Server) pipeSSUDPReply(
 	cs := s.ssSpec
 	var zeroNonce [12]byte
 
+	nextWait := idle
+	var fastTimeouts int
 	for {
 		if sess.user.IsDisabled() {
 			return
 		}
-		_ = sess.natConn.SetReadDeadline(time.Now().Add(idle))
+		_ = sess.natConn.SetReadDeadline(time.Now().Add(nextWait))
+		readStart := time.Now()
 		n, raddr, rbuf, bp, err := relay.ReadPacketZeroIdle(sess.natConn)
 		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, sess.lastSeen.Load())) < idle {
-				continue
+			if isNetTimeoutErr(err) && !sess.user.IsDisabled() {
+				if isFastTimeout(time.Since(readStart), nextWait) {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						return
+					}
+				} else {
+					fastTimeouts = 0
+				}
+				if rem, ok := remainingIdleWait(&sess.lastSeen, idle); ok {
+					nextWait = rem
+					continue
+				}
 			}
 			return
 		}
+		fastTimeouts = 0
+		nextWait = idle
 		ua, ok := raddr.(*net.UDPAddr)
 		if !ok {
 			bufpool.Put(bp)

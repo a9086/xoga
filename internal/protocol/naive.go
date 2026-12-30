@@ -17,6 +17,8 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"github.com/xmg665/xoga/internal/bufpool"
+	"github.com/xmg665/xoga/internal/relay"
 	"github.com/xmg665/xoga/internal/stats"
 )
 
@@ -94,11 +96,15 @@ func (p *naivePadding) write(w io.Writer, data []byte) (int, error) {
 			chunk = chunk[:65535]
 		}
 		pad := rand.IntN(256)
-		buf := make([]byte, 3+len(chunk)+pad)
+		bp := bufpool.Get(3 + len(chunk) + pad)
+		buf := (*bp)[:3+len(chunk)+pad]
 		binary.BigEndian.PutUint16(buf, uint16(len(chunk)))
 		buf[2] = byte(pad)
 		copy(buf[3:], chunk)
-		if _, err := w.Write(buf); err != nil {
+		clear(buf[3+len(chunk):])
+		_, err := w.Write(buf)
+		bufpool.Put(bp)
+		if err != nil {
 			return total, err
 		}
 		p.writePadding++
@@ -112,11 +118,33 @@ func (p *naivePadding) write(w io.Writer, data []byte) (int, error) {
 	return total, nil
 }
 
+type addrOverrideConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *addrOverrideConn) NetConn() net.Conn { return c.Conn }
+func (c *addrOverrideConn) RemoteAddr() net.Addr {
+	if c.remote != nil {
+		return c.remote
+	}
+	return c.Conn.RemoteAddr()
+}
+
 // naiveConn is a padded tunnel over a raw (HTTP/1.1) connection.
 type naiveConn struct {
 	net.Conn
-	r io.Reader
-	p naivePadding
+	remote net.Addr
+	r      io.Reader
+	p      naivePadding
+}
+
+func (c *naiveConn) NetConn() net.Conn { return c.Conn }
+func (c *naiveConn) RemoteAddr() net.Addr {
+	if c.remote != nil {
+		return c.remote
+	}
+	return c.Conn.RemoteAddr()
 }
 
 func (c *naiveConn) Read(b []byte) (int, error) {
@@ -131,10 +159,11 @@ func (c *naiveConn) Write(b []byte) (int, error) { return c.p.write(c.Conn, b) }
 
 // naiveH2Conn is a padded tunnel over one HTTP/2 CONNECT stream.
 type naiveH2Conn struct {
-	body   io.ReadCloser
+	body   *resumableBodyReader
 	w      http.ResponseWriter
 	rc     *http.ResponseController
 	outer  net.Conn
+	remote net.Addr
 	p      naivePadding
 	wmu    sync.Mutex
 	closed chan struct{}
@@ -172,13 +201,26 @@ func (c *naiveH2Conn) Close() error {
 	})
 	return nil
 }
-func (c *naiveH2Conn) LocalAddr() net.Addr  { return c.outer.LocalAddr() }
-func (c *naiveH2Conn) RemoteAddr() net.Addr { return c.outer.RemoteAddr() }
+func (c *naiveH2Conn) LocalAddr() net.Addr {
+	if c.outer != nil {
+		return c.outer.LocalAddr()
+	}
+	return &net.TCPAddr{}
+}
+func (c *naiveH2Conn) RemoteAddr() net.Addr {
+	if c.remote != nil {
+		return c.remote
+	}
+	if c.outer != nil {
+		return c.outer.RemoteAddr()
+	}
+	return &net.TCPAddr{}
+}
 func (c *naiveH2Conn) SetDeadline(t time.Time) error {
 	_ = c.SetReadDeadline(t)
 	return c.SetWriteDeadline(t)
 }
-func (c *naiveH2Conn) SetReadDeadline(t time.Time) error  { return c.rc.SetReadDeadline(t) }
+func (c *naiveH2Conn) SetReadDeadline(t time.Time) error  { return c.body.SetReadDeadline(t) }
 func (c *naiveH2Conn) SetWriteDeadline(t time.Time) error { return c.rc.SetWriteDeadline(t) }
 
 func (s *Server) naiveAuth(h string) *stats.UserEntry {
@@ -236,13 +278,19 @@ func (s *Server) serveNaive(conn net.Conn) {
 }
 
 func (s *Server) naiveH2Request(outer net.Conn, w http.ResponseWriter, r *http.Request) {
+	clientAddr := s.resolveHTTPClientAddr(outer, r)
+	clientIP := relay.ExtractClientIP(clientAddr)
+	if s.isBannedIP(clientIP) {
+		s.naiveCamouflage(w)
+		return
+	}
 	if r.Method != http.MethodConnect || r.Header.Get("Padding") == "" {
 		s.naiveCamouflage(w)
 		return
 	}
 	user := s.naiveAuth(r.Header.Get("Proxy-Authorization"))
 	if user == nil {
-		s.noteAuthFailure(outer)
+		s.noteAuthFailureIP(clientIP)
 		s.naiveCamouflage(w)
 		return
 	}
@@ -257,9 +305,29 @@ func (s *Server) naiveH2Request(outer net.Conn, w http.ResponseWriter, r *http.R
 	if err := rc.Flush(); err != nil {
 		return
 	}
-	c := &naiveH2Conn{body: r.Body, w: w, rc: rc, outer: outer, closed: make(chan struct{})}
-	defer c.Close()
+	br := newResumableBodyReader(r.Body, 2, func() {
+		_ = r.Body.Close()
+	})
+	c := &naiveH2Conn{
+		body:   br,
+		w:      w,
+		rc:     rc,
+		outer:  outer,
+		remote: clientAddr,
+		closed: make(chan struct{}),
+	}
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-r.Context().Done():
+			_ = c.Close()
+		case <-c.closed:
+		}
+	}()
 	s.connectAndRelay(c, user, host, port, nil)
+	_ = c.Close()
+	<-watchDone
 }
 
 // naiveCamouflage answers non-proxy requests like a plain web server.
@@ -278,13 +346,20 @@ func (s *Server) naiveH1(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	clientAddr := s.resolveHTTPClientAddr(conn, req)
+	clientIP := relay.ExtractClientIP(clientAddr)
+	wrapped := &addrOverrideConn{Conn: conn, remote: clientAddr}
+	if s.isBannedIP(clientIP) {
+		drainProbe(wrapped)
+		return
+	}
 	if req.Method != http.MethodConnect || req.Header.Get("Padding") == "" {
-		s.rejectWithFallback(conn, rec.Bytes(), conn)
+		s.rejectWithFallback(wrapped, rec.Bytes(), conn)
 		return
 	}
 	user := s.naiveAuth(req.Header.Get("Proxy-Authorization"))
 	if user == nil {
-		s.rejectWithFallback(conn, rec.Bytes(), conn)
+		s.rejectWithFallback(wrapped, rec.Bytes(), conn)
 		return
 	}
 	host, port, ok := splitConnectTarget(req.Host)
@@ -301,5 +376,5 @@ func (s *Server) naiveH1(conn net.Conn) {
 		pre, _ := br.Peek(n)
 		r = io.MultiReader(bytes.NewReader(append([]byte(nil), pre...)), conn)
 	}
-	s.connectAndRelay(&naiveConn{Conn: conn, r: r}, user, host, port, nil)
+	s.connectAndRelay(&naiveConn{Conn: conn, remote: clientAddr, r: r}, user, host, port, nil)
 }

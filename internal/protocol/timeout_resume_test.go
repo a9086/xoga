@@ -402,8 +402,9 @@ func TestShadowsocksSharedExitIPHotRing(t *testing.T) {
 	dialSS("ss-user-pass-580", []byte("user-580-second-via-hotring"))
 
 	found450, found580 := false, false
+	curIdx := srv.userIdx.Load()
 	for i := 0; i < hotRingSize; i++ {
-		v := srv.hotRing.slots[i].Load()
+		v := curIdx.HotRing.slots[i].Load()
 		if v == 450 { // 0-based idx 449 -> stored as 450
 			found450 = true
 		}
@@ -453,18 +454,19 @@ func TestHotRingTouchAndRemapPreservesActiveUsers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.hotRing.Promote(2) // u3 (ID 303) at old slice idx 2
-	srv.hotRing.Promote(0) // u1 (ID 101) at old slice idx 0
+	srv.userIdx.Load().HotRing.Promote(2) // u3 (ID 303) at old slice idx 2
+	srv.userIdx.Load().HotRing.Promote(0) // u1 (ID 101) at old slice idx 0
 
 	// New index removes u1, inserts u4 at front, shifts u3 to slice idx 1.
 	u4 := stats.NewUserEntry(404, "pass-404", 0, 0, 0, false)
 	newIdx := BuildUserIndexForCipher("shadowsocks", "chacha20-ietf-poly1305", []*stats.UserEntry{u4, u3, u2})
 	srv.UpdateUsers(newIdx)
 
-	if got := srv.hotRing.slots[0].Load(); got != 2 { // u3 is now at slice idx 1 -> encoded as 2
+	updated := srv.userIdx.Load()
+	if got := updated.HotRing.slots[0].Load(); got != 2 { // u3 is now at slice idx 1 -> encoded as 2
 		t.Fatalf("expected u3 remapped to slot 0 as enc=2, got %d", got)
 	}
-	if got := srv.hotRing.slots[1].Load(); got != 0 {
+	if got := updated.HotRing.slots[1].Load(); got != 0 {
 		t.Fatalf("expected removed u1 dropped and slot 1 zeroed, got %d", got)
 	}
 }
@@ -538,7 +540,7 @@ func TestShadowsocksCoalescedReadAheadMultipleChunks(t *testing.T) {
 }
 
 func TestXHTTPUploadSetReadDeadlineReusesTimer(t *testing.T) {
-	u := newXHTTPUpload()
+	u := newXHTTPUpload(nil)
 	defer u.Close()
 
 	_ = u.SetReadDeadline(time.Now().Add(5 * time.Second))

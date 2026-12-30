@@ -283,9 +283,9 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 				spec.RealityPrivateKey = strings.TrimSpace(s)
 			}
 			if s, ok := cc["dest"].(string); ok && s != "" {
-				spec.RealityDest = strings.TrimSpace(s)
+				spec.RealityDest = formatRealityDest(s, 443)
 			} else if s, ok := cc["reality_dest"].(string); ok && s != "" {
-				spec.RealityDest = strings.TrimSpace(s)
+				spec.RealityDest = formatRealityDest(s, 443)
 			}
 			if s, ok := cc["short_id"].(string); ok && s != "" {
 				for _, sid := range strings.Split(s, ",") {
@@ -302,7 +302,7 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 			if arr, ok := cc["server_names"].([]any); ok {
 				for _, it := range arr {
 					if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
-						spec.RealityServerNames = append(spec.RealityServerNames, strings.TrimSpace(s))
+						spec.RealityServerNames = append(spec.RealityServerNames, splitCSVNonEmpty(s)...)
 					}
 				}
 			}
@@ -330,17 +330,17 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 	}
 
 	applyConfigProtocolOverrides(c.cfg, spec)
-	if spec.RealityPrivateKey != "" || c.cfg.IsRealityConfigured() {
+	if spec.TLSMode == 2 || spec.RealityPrivateKey != "" || c.cfg.IsRealityConfigured() {
 		spec.TLSMode = 2
-		if spec.RealityDest == "" && spec.ServerName != "" {
-			spec.RealityDest = formatRealityDest(spec.ServerName, 443)
-		}
 		if len(spec.RealityServerNames) == 0 && spec.ServerName != "" {
-			for _, sn := range strings.Split(spec.ServerName, ",") {
-				if trimmed := strings.TrimSpace(sn); trimmed != "" {
-					spec.RealityServerNames = append(spec.RealityServerNames, trimmed)
-				}
-			}
+			spec.RealityServerNames = splitCSVNonEmpty(spec.ServerName)
+		}
+		if spec.RealityDest != "" {
+			spec.RealityDest = formatRealityDest(spec.RealityDest, 443)
+		} else if len(spec.RealityServerNames) > 0 {
+			spec.RealityDest = formatRealityDest(spec.RealityServerNames[0], 443)
+		} else if spec.ServerName != "" {
+			spec.RealityDest = formatRealityDest(spec.ServerName, 443)
 		}
 	}
 	if spec.Protocol == "hysteria2" {

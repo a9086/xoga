@@ -296,15 +296,25 @@ func (s *Server) relayUDPSession(conn udpClientSide, user *stats.UserEntry) {
 			b := *bp
 			defer bufpool.Put(bp)
 			nextWait := idleDur
+			var fastTimeouts int
 			for {
 				if user.IsDisabled() {
 					_ = conn.Close()
 					return
 				}
 				_ = pc.SetReadDeadline(time.Now().Add(nextWait))
+				readStart := time.Now()
 				n, raddr, rerr := pc.ReadFrom(b)
 				if rerr != nil {
-					if isTimeout(rerr) {
+					if isTimeout(rerr) || isNetTimeoutErr(rerr) {
+						if isFastTimeout(time.Since(readStart), nextWait) {
+							fastTimeouts++
+							if fastTimeouts >= 2 {
+								return
+							}
+						} else {
+							fastTimeouts = 0
+						}
 						if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
 							nextWait = rem
 							continue
@@ -312,6 +322,7 @@ func (s *Server) relayUDPSession(conn udpClientSide, user *stats.UserEntry) {
 					}
 					return
 				}
+				fastTimeouts = 0
 				nextWait = idleDur
 				ua, ok := raddr.(*net.UDPAddr)
 				if !ok {
@@ -368,20 +379,34 @@ func (s *Server) relayUDPSession(conn udpClientSide, user *stats.UserEntry) {
 	bp := bufpool.Get(bufpool.MaxUDPSize)
 	in := *bp
 	defer bufpool.Put(bp)
+	nextWait := idleDur
+	var fastTimeouts int
 	for {
 		if user.IsDisabled() {
 			break
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(idleDur))
+		_ = conn.SetReadDeadline(time.Now().Add(nextWait))
+		readStart := time.Now()
 		n, host, port, err := conn.readPacket(in)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
-				if _, ok := remainingIdleWait(&lastActive, idleDur); ok {
+			if isNetTimeoutErr(err) || isTimeout(err) {
+				if isFastTimeout(time.Since(readStart), nextWait) {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						break
+					}
+				} else {
+					fastTimeouts = 0
+				}
+				if rem, ok := remainingIdleWait(&lastActive, idleDur); ok {
+					nextWait = rem
 					continue
 				}
 			}
 			break
 		}
+		fastTimeouts = 0
+		nextWait = idleDur
 		lastActive.Store(time.Now().UnixNano())
 		aclEng := s.aclEng.Load()
 		if aclEng.IsPortForbidden(port) {

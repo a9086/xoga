@@ -261,9 +261,15 @@ func buildHy2Masquerade(spec string) http.Handler {
 	return nil
 }
 
+// hy2MaxUntrustedClientRxBps (1 Gbps = 125 MB/s) bounds client-declared Hysteria-CC-RX
+// when the panel node does not configure an explicit up_mbps, preventing a malicious client
+// from declaring multi-terabit bandwidth and triggering a Brutal constant-rate packet flood.
+const hy2MaxUntrustedClientRxBps uint64 = 125_000_000
+
 // hy2ServerTxBps returns how fast the server may send to this client (bytes/s), as the official
 // Hysteria 2 server does: the client's declared receive rate (Hysteria-CC-RX), capped by the
-// node's upload bandwidth (up_mbps). 0 means "unknown": keep the default congestion control.
+// node's upload bandwidth (up_mbps) or hy2MaxUntrustedClientRxBps when up_mbps is unset.
+// 0 means "unknown": keep the default congestion control.
 func hy2ServerTxBps(clientRx string, serverUpMbps int, ignoreClientBW bool) uint64 {
 	if ignoreClientBW {
 		return 0
@@ -276,15 +282,41 @@ func hy2ServerTxBps(clientRx string, serverUpMbps int, ignoreClientBW bool) uint
 		if maxTx := uint64(serverUpMbps) * 125000; rx > maxTx {
 			rx = maxTx
 		}
+	} else if rx > hy2MaxUntrustedClientRxBps {
+		rx = hy2MaxUntrustedClientRxBps
 	}
 	return rx
 }
 
-// applyCongestionControl enables Brutal for downloads when the client declared its bandwidth.
-// Without it, server->client traffic would use plain loss-based congestion control and run far
-// slower than the official server on lossy links.
+func hy2EffectiveServerTxBps(clientRx string, serverUpMbps int, ignoreClientBW bool, userLimitBps, nodeLimitBps int64) uint64 {
+	tx := hy2ServerTxBps(clientRx, serverUpMbps, ignoreClientBW)
+	if tx == 0 {
+		return 0
+	}
+	if userLimitBps > 0 && tx > uint64(userLimitBps) {
+		tx = uint64(userLimitBps)
+	}
+	if nodeLimitBps > 0 && tx > uint64(nodeLimitBps) {
+		tx = uint64(nodeLimitBps)
+	}
+	return tx
+}
+
+// applyCongestionControl enables Brutal for downloads when the client declared its bandwidth,
+// clamped by node up_mbps, user speed_limit, and node_speed_limit.
 func (h *hy2ConnState) applyCongestionControl(clientRx string) {
-	if tx := hy2ServerTxBps(clientRx, h.srv.spec.Hy2UpMbps, h.srv.spec.Hy2IgnoreClientBW); tx > 0 {
+	var userBps, nodeBps int64
+	if u := h.user.Load(); u != nil {
+		if ul := u.EffectiveLimiter(); ul != nil {
+			userBps = ul.BytesPerSec()
+		} else if u.Limiter != nil {
+			userBps = u.Limiter.BytesPerSec()
+		}
+	}
+	if h.srv != nil && h.srv.tracker != nil && h.srv.tracker.NodeLimiter != nil {
+		nodeBps = h.srv.tracker.NodeLimiter.BytesPerSec()
+	}
+	if tx := hy2EffectiveServerTxBps(clientRx, h.srv.spec.Hy2UpMbps, h.srv.spec.Hy2IgnoreClientBW, userBps, nodeBps); tx > 0 {
 		hy2cc.UseBrutal(h.qconn, tx)
 		return
 	}

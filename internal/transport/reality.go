@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,42 @@ type RealityOptions struct {
 	FallbackSNI string
 }
 
+func normalizeRealityDest(raw string) string {
+	var parts []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	first := parts[0]
+	if h, p, err := net.SplitHostPort(first); err == nil && h != "" && p != "" {
+		return net.JoinHostPort(h, p)
+	}
+	portStr := "443"
+	if len(parts) > 1 {
+		if _, p, err := net.SplitHostPort(parts[len(parts)-1]); err == nil && p != "" {
+			if n, nerr := strconv.Atoi(p); nerr == nil && n > 0 && n <= 65535 {
+				portStr = p
+			}
+		}
+	}
+	return net.JoinHostPort(strings.Trim(first, "[]"), portStr)
+}
+
+func cleanRealitySNI(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(s, "[]")
+}
+
 // BuildRealityListener wraps `inner` with official `github.com/xtls/reality.NewListener`,
 // providing genuine TLS 1.3 certificate-less handshake & active-probing forward camouflage.
 func BuildRealityListener(inner net.Listener, opts RealityOptions) (net.Listener, error) {
@@ -35,7 +72,14 @@ func BuildRealityListener(inner net.Listener, opts RealityOptions) (net.Listener
 		return nil, fmt.Errorf("construct X25519 private key: %w", err)
 	}
 
-	sniList := opts.ServerNames
+	var sniList []string
+	for _, rawSN := range opts.ServerNames {
+		for _, s := range strings.Split(rawSN, ",") {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				sniList = append(sniList, trimmed)
+			}
+		}
+	}
 	if len(sniList) == 0 && opts.FallbackSNI != "" {
 		for _, s := range strings.Split(opts.FallbackSNI, ",") {
 			if trimmed := strings.TrimSpace(s); trimmed != "" {
@@ -43,26 +87,20 @@ func BuildRealityListener(inner net.Listener, opts RealityOptions) (net.Listener
 			}
 		}
 	}
-	dest := strings.TrimSpace(opts.Dest)
+	dest := normalizeRealityDest(opts.Dest)
 	if dest == "" {
 		if len(sniList) > 0 {
-			cand := strings.TrimSpace(sniList[0])
-			if _, _, err := net.SplitHostPort(cand); err == nil {
-				dest = cand
-			} else {
-				dest = net.JoinHostPort(strings.Trim(cand, "[]"), "443")
-			}
-		} else {
+			dest = normalizeRealityDest(sniList[0])
+		}
+		if dest == "" {
 			dest = "www.apple.com:443"
 		}
-	} else if _, _, splitErr := net.SplitHostPort(dest); splitErr != nil {
-		dest = net.JoinHostPort(strings.Trim(dest, "[]"), "443")
 	}
 
 	serverNames := make(map[string]bool, max(len(sniList), 1))
 	for _, s := range sniList {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			serverNames[trimmed] = true
+		if sni := cleanRealitySNI(s); sni != "" {
+			serverNames[sni] = true
 		}
 	}
 	if len(serverNames) == 0 {
