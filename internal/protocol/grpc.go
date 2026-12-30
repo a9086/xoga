@@ -53,8 +53,11 @@ func (s *Server) serveGRPC(conn net.Conn) {
 		w.WriteHeader(http.StatusOK)
 		rc := http.NewResponseController(w)
 		_ = rc.Flush()
+		br := newResumableBodyReader(r.Body, func() {
+			_ = r.Body.Close()
+		})
 		gc := &grpcConn{
-			body:   r.Body,
+			body:   br,
 			w:      w,
 			rc:     rc,
 			multi:  r.URL.Path == multi && multi != tun,
@@ -68,7 +71,7 @@ func (s *Server) serveGRPC(conn net.Conn) {
 }
 
 type grpcConn struct {
-	body   io.ReadCloser
+	body   *resumableBodyReader
 	w      http.ResponseWriter
 	rc     *http.ResponseController
 	multi  bool
@@ -194,8 +197,8 @@ func (g *grpcConn) Close() error {
 func (g *grpcConn) LocalAddr() net.Addr  { return g.local }
 func (g *grpcConn) RemoteAddr() net.Addr { return g.remote }
 func (g *grpcConn) SetDeadline(t time.Time) error {
-	_ = g.rc.SetReadDeadline(t)
+	_ = g.body.SetReadDeadline(t)
 	return g.rc.SetWriteDeadline(t)
 }
-func (g *grpcConn) SetReadDeadline(t time.Time) error  { return g.rc.SetReadDeadline(t) }
+func (g *grpcConn) SetReadDeadline(t time.Time) error  { return g.body.SetReadDeadline(t) }
 func (g *grpcConn) SetWriteDeadline(t time.Time) error { return g.rc.SetWriteDeadline(t) }

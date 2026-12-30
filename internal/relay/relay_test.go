@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,5 +240,42 @@ func TestWSClientOverflowAndSSRFGuards(t *testing.T) {
 		if _, err := io.ReadFull(cli, reply[:]); err != nil {
 			t.Fatalf("zero-copy splice dropped reply on tick %d: %v", tick, err)
 		}
+	}
+}
+
+type latchedTimeoutConn struct {
+	net.Conn
+	reads int
+}
+
+func (c *latchedTimeoutConn) Read(b []byte) (int, error) {
+	c.reads++
+	return 0, context.DeadlineExceeded
+}
+func (c *latchedTimeoutConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *latchedTimeoutConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func TestCopyOneWayDoesNotSpinOnLatchedDeadline(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	src := &latchedTimeoutConn{Conn: c1}
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		copyOneWay(c2, src, nil, nil, true, 5*time.Second, false, nil, nil, &lastActive)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("copyOneWay busy-spun on latched deadline (reads=%d)", src.reads)
+	}
+	if src.reads > 4 {
+		t.Fatalf("expected copyOneWay to abort quickly on latched deadline, got %d reads", src.reads)
 	}
 }

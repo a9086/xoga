@@ -98,6 +98,9 @@ func PipeBidirectional(
 }
 
 func isNetTimeout(err error) bool {
+	if ne, ok := err.(net.Error); ok {
+		return ne.Timeout()
+	}
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
 }
@@ -222,6 +225,7 @@ func copyOneWay(
 	var lastReadDL time.Time
 	var lastReadEffIdle time.Duration
 	var lastWriteDL time.Time
+	var fastTimeouts int
 	writeRefresh := deadlineRefreshInterval(idleTimeout)
 
 	for {
@@ -239,8 +243,10 @@ func copyOneWay(
 				return
 			}
 		}
+		readStart := time.Now()
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
+			fastTimeouts = 0
 			now := time.Now()
 			if lastActive != nil {
 				lastActive.Store(now.UnixNano())
@@ -273,6 +279,19 @@ func copyOneWay(
 		}
 		if rerr != nil {
 			if isNetTimeout(rerr) && !(user != nil && user.IsDisabled()) && !(abortPeer != nil && abortPeer.Load()) {
+				// Guard against transports with non-resumable one-shot deadlines (e.g. raw HTTP/2
+				// ResponseController.SetReadDeadline) that permanently latch ErrDeadlineExceeded:
+				// if Read returns a timeout immediately after a fresh future deadline twice in a row,
+				// abort instead of busy-spinning at 100% CPU.
+				minWait := min(effIdle/4, 25*time.Millisecond)
+				if nr == 0 && time.Since(readStart) < minWait {
+					fastTimeouts++
+					if fastTimeouts >= 2 {
+						return
+					}
+				} else {
+					fastTimeouts = 0
+				}
 				if isStreamStillActive(lastActive, effectiveIdle(idleTimeout, peerDone)) {
 					lastReadDL = time.Time{}
 					continue

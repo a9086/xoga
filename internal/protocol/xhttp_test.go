@@ -482,4 +482,57 @@ func TestVLESSRealityXHTTP(t *testing.T) {
 			}
 		})
 	}
+
+	// Regression: sending VLESS header alone and pausing >150ms triggers peekInitialPayload's
+	// SetReadDeadline on HTTP/2 stream-one. With resumableBodyReader, the stream must survive
+	// the short read timeout cleanly without latching os.ErrDeadlineExceeded or busy-spinning.
+	t.Run("stream-one-survives-peek-timeout", func(t *testing.T) {
+		port, uuidBytes := startNode(t, "auto", "")
+		hdr := vlessTCPHeader(uuidBytes, echoHost, echoPort)
+		cli, base := realityH2Client(port)
+
+		pr, pw := io.Pipe()
+		req := xhttpReq(http.MethodPost, base+"/xh/", pr)
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, err := cli.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			respCh <- r
+		}()
+
+		// Send ONLY the VLESS header first and pause 250ms (>150ms peekInitialPayload timeout).
+		if _, err := pw.Write(hdr); err != nil {
+			t.Fatal(err)
+		}
+		var resp *http.Response
+		select {
+		case err := <-errCh:
+			t.Fatalf("stream-one Do failed: %v", err)
+		case resp = <-respCh:
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status %d", resp.StatusCode)
+		}
+
+		time.Sleep(250 * time.Millisecond)
+
+		first := []byte("after-150ms-peek-timeout-payload")
+		if _, err := pw.Write(first); err != nil {
+			t.Fatalf("write payload after peek timeout: %v", err)
+		}
+		got := make([]byte, 2+len(first))
+		if _, err := io.ReadFull(resp.Body, got); err != nil {
+			t.Fatalf("read VLESS reply after peek timeout: %v", err)
+		}
+		if got[0] != 0x00 || got[1] != 0x00 || !bytes.Equal(got[2:], first) {
+			t.Fatalf("unexpected reply after peek timeout: %x %q", got[:2], got[2:])
+		}
+		xhttpEchoCheck(t, func(b []byte) { _, _ = pw.Write(b) }, resp.Body, 2)
+		_ = pw.Close()
+	})
 }

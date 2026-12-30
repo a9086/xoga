@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/xmg665/xoga/internal/bufpool"
 )
 
 // XHTTP (Xray SplitHTTP) server transport. Supported modes, matching Xray's
@@ -256,7 +258,11 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		sess := s.xhttpSessionFor(sessionID)
 		done := make(chan struct{})
-		if err := sess.up.setStream(r.Body, done); err != nil {
+		bodyReader := newResumableBodyReader(r.Body, func() {
+			_ = r.Body.Close()
+		})
+		if err := sess.up.setStream(bodyReader, done); err != nil {
+			_ = bodyReader.Close()
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -270,6 +276,7 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 		case <-done:
 		}
+		_ = bodyReader.Close()
 	case sessionID != "" && seq != "":
 		// packet-up: one numbered chunk per request.
 		if !allowed("packet-up") {
@@ -334,6 +341,17 @@ func (s *Server) xhttpDownload(w http.ResponseWriter, r *http.Request, outer net
 	if err := rc.Flush(); err != nil {
 		return
 	}
+	// Wrap raw http.Request.Body (stream-one) with resumableBodyReader so SetReadDeadline
+	// (e.g. 150ms SNI peek or 120s idle checks during active downloads) never triggers
+	// Go HTTP/2's one-shot non-resumable ResponseController.SetReadDeadline.
+	if _, hasDL := up.(interface{ SetReadDeadline(time.Time) error }); !hasDL {
+		closer, _ := up.(io.Closer)
+		up = newResumableBodyReader(up, func() {
+			if closer != nil {
+				_ = closer.Close()
+			}
+		})
+	}
 	c := &xhttpConn{r: up, w: w, rc: rc, outer: outer, reqCtx: r.Context(), closed: make(chan struct{})}
 	if outer == nil {
 		c.remote = &net.TCPAddr{}
@@ -341,7 +359,9 @@ func (s *Server) xhttpDownload(w http.ResponseWriter, r *http.Request, outer net
 			c.remote = a
 		}
 	}
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-r.Context().Done():
 			_ = c.Close()
@@ -350,6 +370,7 @@ func (s *Server) xhttpDownload(w http.ResponseWriter, r *http.Request, outer net
 	}()
 	s.dispatchStream(c)
 	_ = c.Close()
+	<-watchDone
 }
 
 type xhttpConn struct {
@@ -394,7 +415,6 @@ func (c *xhttpConn) Write(b []byte) (int, error) {
 func (c *xhttpConn) Close() error {
 	c.once.Do(func() {
 		close(c.closed)
-		_ = c.rc.SetReadDeadline(time.Now())
 		if cl, ok := c.r.(io.Closer); ok {
 			_ = cl.Close()
 		}
@@ -422,7 +442,7 @@ func (c *xhttpConn) SetReadDeadline(t time.Time) error {
 	if d, ok := c.r.(interface{ SetReadDeadline(time.Time) error }); ok {
 		return d.SetReadDeadline(t)
 	}
-	return c.rc.SetReadDeadline(t)
+	return nil
 }
 func (c *xhttpConn) SetWriteDeadline(t time.Time) error { return c.rc.SetWriteDeadline(t) }
 
@@ -475,6 +495,11 @@ func (u *xhttpUpload) setStream(r io.Reader, done chan struct{}) error {
 	}
 	u.stream = r
 	u.streamOK = done
+	if !u.deadline.IsZero() {
+		if d, ok := r.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = d.SetReadDeadline(u.deadline)
+		}
+	}
 	u.cond.Broadcast()
 	return nil
 }
@@ -499,12 +524,15 @@ func (u *xhttpUpload) Read(b []byte) (int, error) {
 			u.mu.Unlock()
 			n, err := r.Read(b)
 			if err != nil {
-				u.mu.Lock()
-				if u.streamOK != nil {
-					close(u.streamOK)
-					u.streamOK = nil
+				var ne net.Error
+				if !errors.As(err, &ne) || !ne.Timeout() {
+					u.mu.Lock()
+					if u.streamOK != nil {
+						close(u.streamOK)
+						u.streamOK = nil
+					}
+					u.mu.Unlock()
 				}
-				u.mu.Unlock()
 			}
 			return n, err
 		}
@@ -522,11 +550,15 @@ func (u *xhttpUpload) Read(b []byte) (int, error) {
 
 func (u *xhttpUpload) SetReadDeadline(t time.Time) error {
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	u.deadline = t
+	stream := u.stream
 	if t.IsZero() {
 		if u.timer != nil {
 			u.timer.Stop()
+		}
+		u.mu.Unlock()
+		if d, ok := stream.(interface{ SetReadDeadline(time.Time) error }); ok {
+			return d.SetReadDeadline(t)
 		}
 		return nil
 	}
@@ -536,33 +568,50 @@ func (u *xhttpUpload) SetReadDeadline(t time.Time) error {
 			u.timer.Stop()
 		}
 		u.cond.Broadcast()
+		u.mu.Unlock()
+		if dl, ok := stream.(interface{ SetReadDeadline(time.Time) error }); ok {
+			return dl.SetReadDeadline(t)
+		}
 		return nil
 	}
-	if u.timer == nil {
-		u.timer = time.AfterFunc(d, func() {
-			u.mu.Lock()
-			u.cond.Broadcast()
-			u.mu.Unlock()
-		})
-	} else {
-		u.timer.Reset(d)
+	if stream == nil {
+		if u.timer == nil {
+			u.timer = time.AfterFunc(d, func() {
+				u.mu.Lock()
+				u.cond.Broadcast()
+				u.mu.Unlock()
+			})
+		} else {
+			u.timer.Reset(d)
+		}
+	}
+	u.mu.Unlock()
+	if dl, ok := stream.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return dl.SetReadDeadline(t)
 	}
 	return nil
 }
 
 func (u *xhttpUpload) Close() error {
 	u.mu.Lock()
-	defer u.mu.Unlock()
+	var streamCloser io.Closer
 	if !u.closed {
 		u.closed = true
 		if u.streamOK != nil {
 			close(u.streamOK)
 			u.streamOK = nil
 		}
+		if cl, ok := u.stream.(io.Closer); ok {
+			streamCloser = cl
+		}
 		if u.timer != nil {
 			u.timer.Stop()
 		}
 		u.cond.Broadcast()
+	}
+	u.mu.Unlock()
+	if streamCloser != nil {
+		_ = streamCloser.Close()
 	}
 	return nil
 }
@@ -572,3 +621,155 @@ type timeoutErr struct{}
 func (timeoutErr) Error() string   { return "i/o timeout" }
 func (timeoutErr) Timeout() bool   { return true }
 func (timeoutErr) Temporary() bool { return true }
+
+// resumableBodyReader wraps an HTTP/2 request body (whose ResponseController.SetReadDeadline
+// is one-shot and permanently latches os.ErrDeadlineExceeded on timeout) with a genuine,
+// resumable SetReadDeadline so short SNI peeks and long unidirectional downloads never kill
+// the stream or spin at 100% CPU.
+type resumableBodyReader struct {
+	src     io.Reader
+	onClose func()
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	buf      []byte
+	err      error
+	closed   bool
+	deadline time.Time
+	timer    *time.Timer
+	wakeCh   chan struct{}
+}
+
+func newResumableBodyReader(src io.Reader, onClose func()) *resumableBodyReader {
+	r := &resumableBodyReader{
+		src:     src,
+		onClose: onClose,
+		wakeCh:  make(chan struct{}, 1),
+	}
+	r.cond = sync.NewCond(&r.mu)
+	go r.pump()
+	return r
+}
+
+func (r *resumableBodyReader) pump() {
+	bp := bufpool.Get(bufpool.MediumSize)
+	defer bufpool.Put(bp)
+	raw := *bp
+
+	for {
+		r.mu.Lock()
+		for len(r.buf) > 0 && !r.closed {
+			r.mu.Unlock()
+			<-r.wakeCh
+			r.mu.Lock()
+		}
+		if r.closed {
+			r.mu.Unlock()
+			return
+		}
+		r.mu.Unlock()
+
+		n, err := r.src.Read(raw)
+
+		r.mu.Lock()
+		if !r.closed && n > 0 {
+			r.buf = raw[:n]
+		}
+		if err != nil {
+			r.err = err
+		}
+		r.cond.Broadcast()
+		if err != nil || r.closed {
+			for len(r.buf) > 0 && !r.closed {
+				r.mu.Unlock()
+				<-r.wakeCh
+				r.mu.Lock()
+			}
+			r.mu.Unlock()
+			return
+		}
+		r.mu.Unlock()
+	}
+}
+
+func (r *resumableBodyReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	for {
+		if r.closed {
+			r.mu.Unlock()
+			return 0, io.EOF
+		}
+		if len(r.buf) > 0 {
+			n := copy(p, r.buf)
+			r.buf = r.buf[n:]
+			if len(r.buf) == 0 {
+				select {
+				case r.wakeCh <- struct{}{}:
+				default:
+				}
+			}
+			r.mu.Unlock()
+			return n, nil
+		}
+		if r.err != nil {
+			err := r.err
+			r.mu.Unlock()
+			return 0, err
+		}
+		if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
+			r.mu.Unlock()
+			return 0, timeoutErr{}
+		}
+		r.cond.Wait()
+	}
+}
+
+func (r *resumableBodyReader) SetReadDeadline(t time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deadline = t
+	if t.IsZero() {
+		if r.timer != nil {
+			r.timer.Stop()
+		}
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		if r.timer != nil {
+			r.timer.Stop()
+		}
+		r.cond.Broadcast()
+		return nil
+	}
+	if r.timer == nil {
+		r.timer = time.AfterFunc(d, func() {
+			r.mu.Lock()
+			r.cond.Broadcast()
+			r.mu.Unlock()
+		})
+	} else {
+		r.timer.Reset(d)
+	}
+	return nil
+}
+
+func (r *resumableBodyReader) Close() error {
+	r.mu.Lock()
+	wasClosed := r.closed
+	r.closed = true
+	r.buf = nil
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.cond.Broadcast()
+	r.mu.Unlock()
+	select {
+	case r.wakeCh <- struct{}{}:
+	default:
+	}
+	if !wasClosed && r.onClose != nil {
+		r.onClose()
+	}
+	return nil
+}
