@@ -454,12 +454,98 @@ func (s *Server) SSKeySize() int {
 }
 
 func (s *Server) UpdateUsers(idx *UserIndex) {
-	s.userIdx.Store(idx)
-	s.hotRing.Reset()
+	oldIdx := s.userIdx.Swap(idx)
+	s.remapHotRing(oldIdx, idx)
 	s.legacy.sync(idx)
 	s.syncTUICUsers(idx)
 	s.syncMieruUsers(idx)
 	s.syncSSRUsers(idx)
+}
+
+func (s *Server) remapHotRing(oldIdx, newIdx *UserIndex) {
+	if oldIdx == nil || newIdx == nil {
+		s.hotRing.Reset()
+		return
+	}
+	if s.hotRing.slots[0].Load() == 0 {
+		return
+	}
+
+	var remapped [hotRingSize]int32
+	outN := 0
+	seen := make(map[int]struct{}, 64)
+
+	switch {
+	case len(oldIdx.SSUsers) > 0 && len(newIdx.SSUsers) > 0:
+		newPos := make(map[int]int, len(newIdx.SSUsers))
+		for i := range newIdx.SSUsers {
+			if u := newIdx.SSUsers[i].User; u != nil {
+				newPos[u.ID] = i
+			}
+		}
+		for slot := 0; slot < hotRingSize; slot++ {
+			enc := int(s.hotRing.slots[slot].Load())
+			if enc == 0 {
+				break
+			}
+			oldPos := enc - 1
+			if oldPos < 0 || oldPos >= len(oldIdx.SSUsers) {
+				continue
+			}
+			u := oldIdx.SSUsers[oldPos].User
+			if u == nil {
+				continue
+			}
+			if np, ok := newPos[u.ID]; ok {
+				if _, dup := seen[np]; !dup {
+					seen[np] = struct{}{}
+					remapped[outN] = int32(np + 1)
+					outN++
+				}
+			}
+		}
+	case len(oldIdx.VMessUsers) > 0 && len(newIdx.VMessUsers) > 0:
+		newPos := make(map[int]int, len(newIdx.VMessUsers))
+		for i := range newIdx.VMessUsers {
+			if u := newIdx.VMessUsers[i].User; u != nil {
+				newPos[u.ID] = i
+			}
+		}
+		for slot := 0; slot < hotRingSize; slot++ {
+			enc := int(s.hotRing.slots[slot].Load())
+			if enc == 0 {
+				break
+			}
+			oldPos := enc - 1
+			if oldPos < 0 || oldPos >= len(oldIdx.VMessUsers) {
+				continue
+			}
+			u := oldIdx.VMessUsers[oldPos].User
+			if u == nil {
+				continue
+			}
+			if np, ok := newPos[u.ID]; ok {
+				if _, dup := seen[np]; !dup {
+					seen[np] = struct{}{}
+					remapped[outN] = int32(np + 1)
+					outN++
+				}
+			}
+		}
+	default:
+		s.hotRing.Reset()
+		return
+	}
+
+	for i := 0; i < outN; i++ {
+		s.hotRing.slots[i].Store(remapped[i])
+	}
+	for i := outN; i < hotRingSize; i++ {
+		if s.hotRing.slots[i].Load() == 0 {
+			break
+		}
+		s.hotRing.slots[i].Store(0)
+	}
 }
 
 func (s *Server) UpdateACL(eng *acl.Engine) {

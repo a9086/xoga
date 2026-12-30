@@ -38,15 +38,25 @@ func tryCopyFromRawTCP(
 		}
 	}()
 
+	var lastReadDL time.Time
+	var lastReadEffIdle time.Duration
+	var lastWriteDL time.Time
+	writeRefresh := deadlineRefreshInterval(idleTimeout)
+
 	for {
 		if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
 			return true
 		}
 		effIdle := effectiveIdle(idleTimeout, peerDone)
-		_ = srcTCP.SetReadDeadline(time.Now().Add(effIdle))
-		if abortPeer != nil && abortPeer.Load() {
-			_ = srcTCP.SetReadDeadline(time.Now())
-			return true
+		if lastReadDL.IsZero() || effIdle != lastReadEffIdle || time.Since(lastReadDL) >= deadlineRefreshInterval(effIdle) {
+			now := time.Now()
+			_ = srcTCP.SetReadDeadline(now.Add(effIdle))
+			lastReadDL = now
+			lastReadEffIdle = effIdle
+			if abortPeer != nil && abortPeer.Load() {
+				_ = srcTCP.SetReadDeadline(now)
+				return true
+			}
 		}
 		var nr int
 		var readErr error
@@ -81,8 +91,9 @@ func tryCopyFromRawTCP(
 		})
 
 		if nr > 0 {
+			now := time.Now()
 			if lastActive != nil {
-				lastActive.Store(time.Now().UnixNano())
+				lastActive.Store(now.UnixNano())
 			}
 			if user != nil {
 				if ul := user.EffectiveLimiter(); ul != nil {
@@ -98,14 +109,13 @@ func tryCopyFromRawTCP(
 				nodeLim.Wait(nr)
 			}
 
-			_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if lastWriteDL.IsZero() || now.Sub(lastWriteDL) >= writeRefresh {
+				_ = dst.SetWriteDeadline(now.Add(idleTimeout))
+				lastWriteDL = now
+			}
 			nw, werr := writeFull(dst, (*bp)[:nr])
 			if nw > 0 && lastActive != nil {
 				lastActive.Store(time.Now().UnixNano())
-			}
-			if nr < slabSize {
-				bufpool.Put(bp)
-				bp = nil
 			}
 			if werr != nil || nw != nr {
 				return true
@@ -117,6 +127,7 @@ func tryCopyFromRawTCP(
 		if rerr != nil {
 			if isNetTimeout(rerr) && !(user != nil && user.IsDisabled()) && !(abortPeer != nil && abortPeer.Load()) {
 				if isStreamStillActive(lastActive, effectiveIdle(idleTimeout, peerDone)) {
+					lastReadDL = time.Time{}
 					continue
 				}
 			}

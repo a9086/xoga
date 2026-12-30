@@ -28,13 +28,9 @@ type authBanEntry struct {
 
 const authBanMaxEntries = 200000
 
-func (s *Server) clientIPForBan(conn net.Conn) (netip.Addr, bool) {
-	if !s.cfg.InvalidAccessEnable || conn == nil {
+func (s *Server) validBanIP(ip netip.Addr) (netip.Addr, bool) {
+	if !s.cfg.InvalidAccessEnable || !ip.IsValid() {
 		return netip.Addr{}, false
-	}
-	ip := relay.ExtractClientIP(conn.RemoteAddr())
-	if !ip.IsValid() {
-		return ip, false
 	}
 	ip = ip.Unmap()
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() {
@@ -43,9 +39,25 @@ func (s *Server) clientIPForBan(conn net.Conn) (netip.Addr, bool) {
 	return ip, true
 }
 
+func (s *Server) clientIPForBan(conn net.Conn) (netip.Addr, bool) {
+	if !s.cfg.InvalidAccessEnable || conn == nil {
+		return netip.Addr{}, false
+	}
+	return s.validBanIP(relay.ExtractClientIP(conn.RemoteAddr()))
+}
+
 // isBanned reports whether conn's client IP is currently banned.
 func (s *Server) isBanned(conn net.Conn) bool {
 	ip, ok := s.clientIPForBan(conn)
+	if !ok {
+		return false
+	}
+	return s.isBannedIP(ip)
+}
+
+// isBannedIP reports whether ip is currently banned.
+func (s *Server) isBannedIP(ip netip.Addr) bool {
+	ip, ok := s.validBanIP(ip)
 	if !ok {
 		return false
 	}
@@ -60,6 +72,15 @@ func (s *Server) isBanned(conn net.Conn) bool {
 // noteAuthFailure records a failed authentication from conn's client IP.
 func (s *Server) noteAuthFailure(conn net.Conn) {
 	ip, ok := s.clientIPForBan(conn)
+	if !ok {
+		return
+	}
+	s.noteAuthFailureIP(ip)
+}
+
+// noteAuthFailureIP records a failed authentication from client IP (used by TCP and UDP handlers).
+func (s *Server) noteAuthFailureIP(ip netip.Addr) {
+	ip, ok := s.validBanIP(ip)
 	if !ok {
 		return
 	}

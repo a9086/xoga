@@ -303,6 +303,7 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 			if checkVMessBlock(blocks[uIdx], authSlice, scratch, minTS) {
 				matched = &idx.VMessUsers[uIdx]
 				s.ipHints.Store(clientIP, uIdx)
+				s.hotRing.Touch(slot)
 				break
 			}
 		}

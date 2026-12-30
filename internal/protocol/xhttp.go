@@ -170,6 +170,8 @@ func (s *Server) dropXHTTPSession(sess *xhttpSession) {
 	sess.up.Close()
 }
 
+var xhttpPaddingStr = strings.Repeat("X", 1000)
+
 func (s *Server) xhttpNotFound(w http.ResponseWriter) {
 	w.Header().Set("Server", "nginx")
 	w.WriteHeader(http.StatusNotFound)
@@ -212,7 +214,7 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST")
-	w.Header().Set("X-Padding", strings.Repeat("X", 100+int(time.Now().UnixNano()%900)))
+	w.Header().Set("X-Padding", xhttpPaddingStr[:100+int(time.Now().UnixNano()%900)])
 	if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 		w.Header().Set("Access-Control-Allow-Methods", r.Header.Get("Access-Control-Request-Method"))
 		if reqHeaders := r.Header.Get("Access-Control-Request-Headers"); reqHeaders != "" {
@@ -224,13 +226,10 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	sessionID, seq := "", ""
-	if len(parts) > 0 {
-		sessionID = parts[0]
-	}
-	if len(parts) > 1 {
-		seq = parts[1]
+	trimmed := strings.Trim(rest, "/")
+	sessionID, seq, _ := strings.Cut(trimmed, "/")
+	if idx := strings.IndexByte(seq, '/'); idx >= 0 {
+		seq = seq[:idx]
 	}
 	mode := s.spec.XHTTPMode
 	allowed := func(m string) bool {
@@ -286,10 +285,21 @@ func (s *Server) serveXHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, xhttpMaxEachPost+1))
-		if err != nil || len(body) > xhttpMaxEachPost {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		var body []byte
+		if r.ContentLength == 0 {
+			body = nil
+		} else if r.ContentLength > 0 {
+			body = make([]byte, r.ContentLength)
+			if _, err := io.ReadFull(r.Body, body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		} else {
+			body, err = io.ReadAll(io.LimitReader(r.Body, xhttpMaxEachPost+1))
+			if err != nil || len(body) > xhttpMaxEachPost {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 		}
 		sess := s.xhttpSessionFor(sessionID)
 		if err := sess.up.push(n, body); err != nil {
@@ -514,18 +524,29 @@ func (u *xhttpUpload) SetReadDeadline(t time.Time) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.deadline = t
-	if u.timer != nil {
-		u.timer.Stop()
-		u.timer = nil
+	if t.IsZero() {
+		if u.timer != nil {
+			u.timer.Stop()
+		}
+		return nil
 	}
-	if !t.IsZero() {
-		u.timer = time.AfterFunc(time.Until(t), func() {
+	d := time.Until(t)
+	if d <= 0 {
+		if u.timer != nil {
+			u.timer.Stop()
+		}
+		u.cond.Broadcast()
+		return nil
+	}
+	if u.timer == nil {
+		u.timer = time.AfterFunc(d, func() {
 			u.mu.Lock()
 			u.cond.Broadcast()
 			u.mu.Unlock()
 		})
+	} else {
+		u.timer.Reset(d)
 	}
-	u.cond.Broadcast()
 	return nil
 }
 

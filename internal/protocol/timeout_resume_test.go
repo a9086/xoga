@@ -415,3 +415,158 @@ func TestShadowsocksSharedExitIPHotRing(t *testing.T) {
 		t.Fatalf("expected both active users to be promoted into hotRing (450=%v, 580=%v)", found450, found580)
 	}
 }
+
+func TestHotRingTouchAndRemapPreservesActiveUsers(t *testing.T) {
+	var ring hotUserRing
+	for i := 0; i < 64; i++ {
+		ring.Promote(i)
+	}
+	// Slot 60 holds user idx 60 (encoded as 61); repeated Touch must bubble it near the front without holes.
+	pos := 60
+	for step := 0; step < 6 && pos >= 4; step++ {
+		ring.Touch(pos)
+		pos >>= 1
+	}
+	foundAt := -1
+	for i := 0; i < 64; i++ {
+		v := ring.slots[i].Load()
+		if v == 0 {
+			t.Fatalf("unexpected zero hole at slot %d after Touch", i)
+		}
+		if v == 61 {
+			foundAt = i
+		}
+	}
+	if foundAt < 0 || foundAt >= 4 {
+		t.Fatalf("expected touched user 60 to bubble into top 4 slots, got slot %d", foundAt)
+	}
+
+	// Verify Server.UpdateUsers preserves and remaps active hotRing users across panel syncs.
+	u1 := stats.NewUserEntry(101, "pass-101", 0, 0, 0, false)
+	u2 := stats.NewUserEntry(202, "pass-202", 0, 0, 0, false)
+	u3 := stats.NewUserEntry(303, "pass-303", 0, 0, 0, false)
+	oldIdx := BuildUserIndexForCipher("shadowsocks", "chacha20-ietf-poly1305", []*stats.UserEntry{u1, u2, u3})
+
+	cfg := config.Default()
+	spec := &panel.NodeSpec{Protocol: "shadowsocks", Cipher: "chacha20-ietf-poly1305", ServerPort: 10086}
+	srv, err := NewServer(cfg, spec, stats.NewTracker(cfg), oldIdx, acl.NewEngine(false, "", "", "", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.hotRing.Promote(2) // u3 (ID 303) at old slice idx 2
+	srv.hotRing.Promote(0) // u1 (ID 101) at old slice idx 0
+
+	// New index removes u1, inserts u4 at front, shifts u3 to slice idx 1.
+	u4 := stats.NewUserEntry(404, "pass-404", 0, 0, 0, false)
+	newIdx := BuildUserIndexForCipher("shadowsocks", "chacha20-ietf-poly1305", []*stats.UserEntry{u4, u3, u2})
+	srv.UpdateUsers(newIdx)
+
+	if got := srv.hotRing.slots[0].Load(); got != 2 { // u3 is now at slice idx 1 -> encoded as 2
+		t.Fatalf("expected u3 remapped to slot 0 as enc=2, got %d", got)
+	}
+	if got := srv.hotRing.slots[1].Load(); got != 0 {
+		t.Fatalf("expected removed u1 dropped and slot 1 zeroed, got %d", got)
+	}
+}
+
+type ssCountingReadConn struct {
+	net.Conn
+	buf   []byte
+	reads int
+}
+
+func (c *ssCountingReadConn) Read(p []byte) (int, error) {
+	c.reads++
+	if len(c.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.buf)
+	c.buf = c.buf[n:]
+	return n, nil
+}
+
+func TestShadowsocksCoalescedReadAheadMultipleChunks(t *testing.T) {
+	cs, err := parseSSCipher("chacha20-ietf-poly1305")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subkey := make([]byte, 32)
+	_, _ = rand.Read(subkey)
+	aead, err := cs.makeAEAD(subkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chunks := [][]byte{
+		[]byte("chunk-one-payload"),
+		[]byte("chunk-two-slightly-longer-payload"),
+		[]byte("chunk-three-final"),
+	}
+	var wire []byte
+	var wn [12]byte
+	for _, ch := range chunks {
+		var lb [2]byte
+		binary.BigEndian.PutUint16(lb[:], uint16(len(ch)))
+		wire = aead.Seal(wire, wn[:], lb[:], nil)
+		incNonce(&wn)
+		wire = aead.Seal(wire, wn[:], ch, nil)
+		incNonce(&wn)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	rc := &ssCountingReadConn{Conn: c1, buf: wire}
+	ssConn := &ssAEADStreamConn{Conn: rc, cs: cs, readAEAD: aead}
+	defer ssConn.Close()
+
+	buf := make([]byte, 16*1024)
+	for i, want := range chunks {
+		n, err := ssConn.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("chunk %d mismatch: got %q err=%v want %q", i, buf[:n], err, want)
+		}
+	}
+	// All 3 chunks (6 AEAD frames) must have been satisfied in a single underlying Read!
+	if rc.reads != 1 {
+		t.Fatalf("expected 1 coalesced underlying Read for 3 chunks, got %d", rc.reads)
+	}
+	if ssConn.rxBuf != nil {
+		t.Fatal("expected rxBuf released back to bufpool once drained")
+	}
+}
+
+func TestXHTTPUploadSetReadDeadlineReusesTimer(t *testing.T) {
+	u := newXHTTPUpload()
+	defer u.Close()
+
+	_ = u.SetReadDeadline(time.Now().Add(5 * time.Second))
+	firstTimer := u.timer
+	if firstTimer == nil {
+		t.Fatal("expected timer created on first future SetReadDeadline")
+	}
+	_ = u.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if u.timer != firstTimer {
+		t.Fatal("expected SetReadDeadline to reuse existing timer via Reset")
+	}
+
+	// Past deadline must wake blocked Read immediately with timeoutErr.
+	errCh := make(chan error, 1)
+	go func() {
+		var b [16]byte
+		_, err := u.Read(b[:])
+		errCh <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	_ = u.SetReadDeadline(time.Now())
+	select {
+	case err := <-errCh:
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected timeout error, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("blocked xhttpUpload.Read did not wake on immediate SetReadDeadline")
+	}
+}

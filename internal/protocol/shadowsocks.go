@@ -118,6 +118,45 @@ func ssHKDFSHA1(masterKey, salt, dst []byte) {
 	}
 }
 
+// ssSaltPrep precomputes HMAC-SHA1 inner/outer padded key blocks for a single incoming salt
+// so multi-user classic AEAD scans don't re-XOR the same salt for every candidate user.
+type ssSaltPrep struct {
+	ipad [64]byte
+	opad [64]byte
+}
+
+func prepSSSalt(salt []byte) ssSaltPrep {
+	var p ssSaltPrep
+	for i := range 64 {
+		p.ipad[i] = 0x36
+		p.opad[i] = 0x5c
+	}
+	for i, b := range salt {
+		p.ipad[i] ^= b
+		p.opad[i] ^= b
+	}
+	return p
+}
+
+func (p *ssSaltPrep) hkdfSHA1(masterKey, dst []byte) {
+	var inner [64 + 64]byte
+	copy(inner[:64], p.ipad[:])
+	n := 64 + copy(inner[64:], masterKey)
+	ih := sha1.Sum(inner[:n])
+
+	var outer [64 + sha1.Size]byte
+	copy(outer[:64], p.opad[:])
+	copy(outer[64:], ih[:])
+	prk := sha1.Sum(outer[:])
+
+	t1 := hmacSHA1Small(prk[:], ssSubkeyInfo, []byte{1}, nil)
+	copied := copy(dst, t1[:])
+	if copied < len(dst) {
+		t2 := hmacSHA1Small(prk[:], t1[:], ssSubkeyInfo, []byte{2})
+		copy(dst[copied:], t2[:])
+	}
+}
+
 func (s *Server) handleShadowsocksTCP(conn net.Conn) {
 	if s.ssSpec.is2022 {
 		s.handleSS2022TCP(conn)
@@ -143,6 +182,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 		return
 	}
 
+	saltPrep := prepSSSalt(salt[:cs.saltSize])
 	var matchedUser *stats.UserEntry
 	var matchedKey []byte
 	var decAead cipher.AEAD
@@ -164,7 +204,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	}
 	tryUser := func(uIdx int) bool {
 		u := &idx.SSUsers[uIdx]
-		deriveSSSubkey(cs, u.MasterKey, salt[:cs.saltSize], subkey[:cs.keySize])
+		saltPrep.hkdfSHA1(u.MasterKey, subkey[:cs.keySize])
 		aead, err := cs.makeAEAD(subkey[:cs.keySize])
 		if err != nil {
 			return false
@@ -199,6 +239,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 			markTested(uIdx)
 			if tryUser(uIdx) {
 				s.ipHints.Store(clientIP, uIdx)
+				s.hotRing.Touch(slot)
 				break
 			}
 		}
@@ -212,7 +253,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 			var sk [32]byte
 			var pl [2]byte
 			var zn [12]byte
-			deriveSSSubkey(cs, idx.SSUsers[i].MasterKey, salt[:cs.saltSize], sk[:cs.keySize])
+			saltPrep.hkdfSHA1(idx.SSUsers[i].MasterKey, sk[:cs.keySize])
 			aead, err := cs.makeAEAD(sk[:cs.keySize])
 			if err != nil {
 				return false
@@ -392,6 +433,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 				markTested(uIdx)
 				if tryUser(uIdx) {
 					s.ipHints.Store(clientIP, uIdx)
+					s.hotRing.Touch(slot)
 					break
 				}
 			}
@@ -508,11 +550,11 @@ type ssAEADStreamConn struct {
 	readAEAD        cipher.AEAD
 	readNonce       [12]byte
 	leftover        []byte
-	lenHdrBuf       [18]byte // preserves partial 18-byte length header across timeouts
-	lenHdrRead      int      // bytes of lenHdrBuf already read
-	pendingBodyBuf  *[]byte  // preserves partial chunk body across short timeouts (e.g. 150ms SNI peek)
-	pendingBodySize int
-	pendingBodyRead int
+	rxBuf           *[]byte // pooled ciphertext read-ahead slab; released to bufpool whenever drained
+	rxOff           int
+	rxEnd           int
+	rxEOF           bool
+	pendingChunkLen int // >0 when 18-byte length header was already decrypted and body is pending
 
 	writeMu     sync.Mutex
 	writeAEAD   cipher.AEAD
@@ -524,14 +566,19 @@ func (c *ssAEADStreamConn) CanHalfCloseWrite() bool {
 	return false
 }
 
+func (c *ssAEADStreamConn) releaseRxBufLocked() {
+	if c.rxBuf != nil {
+		bufpool.Put(c.rxBuf)
+		c.rxBuf = nil
+		c.rxOff = 0
+		c.rxEnd = 0
+	}
+}
+
 func (c *ssAEADStreamConn) releasePendingBuf() {
 	c.readMu.Lock()
-	if c.pendingBodyBuf != nil {
-		bufpool.Put(c.pendingBodyBuf)
-		c.pendingBodyBuf = nil
-		c.pendingBodySize = 0
-		c.pendingBodyRead = 0
-	}
+	c.releaseRxBufLocked()
+	c.pendingChunkLen = 0
 	c.readMu.Unlock()
 }
 
@@ -539,6 +586,82 @@ func (c *ssAEADStreamConn) Close() error {
 	err := c.Conn.Close()
 	c.releasePendingBuf()
 	return err
+}
+
+func (c *ssAEADStreamConn) ensureRxBytesLocked(need int) error {
+	if c.rxEnd-c.rxOff >= need {
+		return nil
+	}
+	if c.rxEOF {
+		if c.rxEnd == c.rxOff && c.pendingChunkLen == 0 {
+			c.releaseRxBufLocked()
+			return io.EOF
+		}
+		c.releaseRxBufLocked()
+		c.pendingChunkLen = 0
+		return io.ErrUnexpectedEOF
+	}
+
+	if c.rxBuf == nil {
+		want := bufpool.LargeSize
+		if need > want {
+			want = need
+		}
+		c.rxBuf = bufpool.Get(want)
+		c.rxOff = 0
+		c.rxEnd = 0
+	} else if cap(*c.rxBuf) < need {
+		nb := bufpool.Get(need)
+		unread := copy((*nb)[:cap(*nb)], (*c.rxBuf)[c.rxOff:c.rxEnd])
+		bufpool.Put(c.rxBuf)
+		c.rxBuf = nb
+		c.rxOff = 0
+		c.rxEnd = unread
+	} else if cap(*c.rxBuf)-c.rxOff < need {
+		unread := copy((*c.rxBuf)[:cap(*c.rxBuf)], (*c.rxBuf)[c.rxOff:c.rxEnd])
+		c.rxOff = 0
+		c.rxEnd = unread
+	}
+
+	buf := (*c.rxBuf)[:cap(*c.rxBuf)]
+	for c.rxEnd-c.rxOff < need {
+		n, err := c.Conn.Read(buf[c.rxEnd:])
+		c.rxEnd += n
+		if errors.Is(err, io.EOF) {
+			c.rxEOF = true
+			if c.rxEnd-c.rxOff >= need {
+				return nil
+			}
+			if c.rxEnd == c.rxOff && c.pendingChunkLen == 0 {
+				c.releaseRxBufLocked()
+				return io.EOF
+			}
+			c.releaseRxBufLocked()
+			c.pendingChunkLen = 0
+			return io.ErrUnexpectedEOF
+		}
+		if c.rxEnd-c.rxOff >= need {
+			return nil
+		}
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				if c.rxEnd == c.rxOff && c.pendingChunkLen == 0 {
+					c.releaseRxBufLocked()
+				}
+				return err
+			}
+			c.releaseRxBufLocked()
+			c.pendingChunkLen = 0
+			return err
+		}
+		if n == 0 {
+			c.releaseRxBufLocked()
+			c.pendingChunkLen = 0
+			return io.ErrNoProgress
+		}
+	}
+	return nil
 }
 
 func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
@@ -555,67 +678,45 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 	}
 
 	// Preserve both the 18-byte length header AND partial chunk body across short timeouts
-	// (e.g. 150ms SNI peek) without overwriting caller-set deadlines.
-	if c.pendingBodyBuf == nil {
-		for c.lenHdrRead < 18 {
-			n, err := c.Conn.Read(c.lenHdrBuf[c.lenHdrRead:18])
-			c.lenHdrRead += n
-			if c.lenHdrRead >= 18 {
-				break
-			}
-			if err != nil {
-				return 0, err
-			}
-		}
-		c.lenHdrRead = 0 // reset for next chunk
-		var lenPlain [2]byte
-		if _, err := c.readAEAD.Open(lenPlain[:0], c.readNonce[:], c.lenHdrBuf[:], nil); err != nil {
+	// (e.g. 150ms SNI peek) without overwriting caller-set deadlines, while coalescing
+	// header + body into a single read(2) syscall via a pooled read-ahead buffer.
+	if c.pendingChunkLen == 0 {
+		if err := c.ensureRxBytesLocked(18); err != nil {
 			return 0, err
 		}
+		hdr := (*c.rxBuf)[c.rxOff : c.rxOff+18]
+		var lenPlain [2]byte
+		if _, err := c.readAEAD.Open(lenPlain[:0], c.readNonce[:], hdr, nil); err != nil {
+			c.releaseRxBufLocked()
+			return 0, err
+		}
+		c.rxOff += 18
 		incNonce(&c.readNonce)
 
 		chunkLen := int(binary.BigEndian.Uint16(lenPlain[:]))
 		if !c.is2022 && chunkLen > 0x3FFF {
 			// Top two bits must be zero for classic AEAD: treat as a corrupted stream.
+			c.releaseRxBufLocked()
 			return 0, errors.New("shadowsocks: invalid AEAD chunk length")
 		}
 		if chunkLen == 0 {
+			c.releaseRxBufLocked()
 			return 0, io.EOF
 		}
-
-		c.pendingBodyBuf = bufpool.Get(chunkLen + 16)
-		c.pendingBodySize = chunkLen + 16
-		c.pendingBodyRead = 0
+		c.pendingChunkLen = chunkLen
 	}
 
-	enc := (*c.pendingBodyBuf)[:c.pendingBodySize]
-	for c.pendingBodyRead < c.pendingBodySize {
-		n, err := c.Conn.Read(enc[c.pendingBodyRead:c.pendingBodySize])
-		c.pendingBodyRead += n
-		if c.pendingBodyRead >= c.pendingBodySize {
-			break
-		}
-		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				return 0, err
-			}
-			bufpool.Put(c.pendingBodyBuf)
-			c.pendingBodyBuf = nil
-			c.pendingBodySize = 0
-			c.pendingBodyRead = 0
-			return 0, err
-		}
+	needBody := c.pendingChunkLen + 16
+	if err := c.ensureRxBytesLocked(needBody); err != nil {
+		return 0, err
 	}
-
-	bp := c.pendingBodyBuf
-	c.pendingBodyBuf = nil
-	c.pendingBodySize = 0
-	c.pendingBodyRead = 0
-	defer bufpool.Put(bp)
+	enc := (*c.rxBuf)[c.rxOff : c.rxOff+needBody]
+	c.rxOff += needBody
+	c.pendingChunkLen = 0
 
 	plain, err := c.readAEAD.Open(enc[:0], c.readNonce[:], enc, nil)
 	if err != nil {
+		c.releaseRxBufLocked()
 		return 0, err
 	}
 	incNonce(&c.readNonce)
@@ -623,6 +724,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 	n := copy(p, plain)
 	if n < len(plain) {
 		c.leftover = append(c.leftover[:0], plain[n:]...)
+	}
+	if c.rxOff == c.rxEnd {
+		c.releaseRxBufLocked()
 	}
 	return n, nil
 }
@@ -788,6 +892,10 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 	buf := *bp
 	defer bufpool.Put(bp)
 
+	plainBp := bufpool.Get(bufpool.MaxUDPSize)
+	plainBuf := *plainBp
+	defer bufpool.Put(plainBp)
+
 	var zeroNonce [12]byte
 
 	dispatchUDP := func(clientAddr net.Addr, clientIP netip.Addr, matchedUser *stats.UserEntry, matchedKey []byte, host string, port uint16, payload []byte) {
@@ -893,6 +1001,10 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		if n <= cs.saltSize+16+4 {
 			continue
 		}
+		clientIP := relay.ExtractClientIP(clientAddr)
+		if s.isBannedIP(clientIP) {
+			continue
+		}
 		salt := buf[:cs.saltSize]
 		ct := buf[cs.saltSize:n]
 
@@ -901,11 +1013,11 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 			continue
 		}
 
+		saltPrep := prepSSSalt(salt)
 		var matchedUser *stats.UserEntry
 		var matchedKey []byte
 		var plain []byte
 		var subkey [32]byte
-		plainBuf := make([]byte, len(ct))
 
 		var tested [256]uint64
 		markTested := func(uIdx int) {
@@ -921,7 +1033,7 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		}
 		tryUDPUser := func(uIdx int) bool {
 			u := &idx.SSUsers[uIdx]
-			deriveSSSubkey(cs, u.MasterKey, salt, subkey[:cs.keySize])
+			saltPrep.hkdfSHA1(u.MasterKey, subkey[:cs.keySize])
 			aead, err := cs.makeAEAD(subkey[:cs.keySize])
 			if err != nil {
 				return false
@@ -936,7 +1048,6 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 			return true
 		}
 
-		clientIP := relay.ExtractClientIP(clientAddr)
 		if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
 			markTested(hintIdx)
 			tryUDPUser(hintIdx)
@@ -954,6 +1065,7 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 				markTested(uIdx)
 				if tryUDPUser(uIdx) {
 					s.ipHints.Store(clientIP, uIdx)
+					s.hotRing.Touch(slot)
 					break
 				}
 			}
@@ -970,7 +1082,11 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 				}
 			}
 		}
-		if matchedUser == nil || matchedUser.IsDisabled() {
+		if matchedUser == nil {
+			s.noteAuthFailureIP(clientIP)
+			continue
+		}
+		if matchedUser.IsDisabled() {
 			continue
 		}
 		// Reject replayed Shadowsocks UDP packets so attackers cannot amplify traffic or drain user quota!
@@ -1075,7 +1191,8 @@ func (s *Server) pipeSSUDPReply(
 			bufpool.Put(bp)
 			continue
 		}
-		plain := make([]byte, 0, 22+n)
+		plainBp := bufpool.Get(22 + n)
+		plain := (*plainBp)[:0]
 		if ip4 != nil {
 			plain = append(plain, 0x01)
 			plain = append(plain, ip4...)
@@ -1089,16 +1206,21 @@ func (s *Server) pipeSSUDPReply(
 		plain = append(plain, rbuf[:n]...)
 		bufpool.Put(bp)
 
-		out := make([]byte, cs.saltSize, cs.saltSize+len(plain)+16)
-		_, _ = rand.Read(out[:cs.saltSize])
+		outBp := bufpool.Get(cs.saltSize + len(plain) + 16)
+		out := (*outBp)[:cs.saltSize]
+		_, _ = rand.Read(out)
 		var subkey [32]byte
-		deriveSSSubkey(cs, sess.masterKey, out[:cs.saltSize], subkey[:cs.keySize])
+		deriveSSSubkey(cs, sess.masterKey, out, subkey[:cs.keySize])
 		aead, err := cs.makeAEAD(subkey[:cs.keySize])
 		if err != nil {
+			bufpool.Put(plainBp)
+			bufpool.Put(outBp)
 			return
 		}
 		out = aead.Seal(out, zeroNonce[:], plain, nil)
+		bufpool.Put(plainBp)
 		_, _ = mainPC.WriteTo(out, clientAddr)
+		bufpool.Put(outBp)
 	}
 }
 

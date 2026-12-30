@@ -80,6 +80,24 @@ func (r *hotUserRing) Promote(idx int) {
 	r.slots[pos].Store(target)
 }
 
+// Touch moves a matched slot halfway toward the front when slot >= 4 so actively
+// connecting users stay in the first few L1 slots instead of scanning hundreds of
+// cold slots behind a shared exit IP. Never writes 0 before a non-zero slot.
+func (r *hotUserRing) Touch(slot int) {
+	if slot < 4 || slot >= hotRingSize {
+		return
+	}
+	cur := r.slots[slot].Load()
+	if cur == 0 {
+		return
+	}
+	dst := slot >> 1
+	prev := r.slots[dst].Swap(cur)
+	if prev != 0 && prev != cur {
+		r.slots[slot].Store(prev)
+	}
+}
+
 func (r *hotUserRing) Reset() {
 	for i := 0; i < hotRingSize; i++ {
 		r.slots[i].Store(0)

@@ -183,7 +183,7 @@ func parseVLESSAddr(r io.Reader) (string, error) {
 type vlessRespConn struct {
 	net.Conn
 	mu       sync.Mutex
-	sentResp bool
+	sentResp atomic.Bool
 }
 
 func (v *vlessRespConn) NetConn() net.Conn {
@@ -206,10 +206,13 @@ func (v *vlessRespConn) CloseWrite() error {
 }
 
 func (v *vlessRespConn) FlushResponseHeader() error {
+	if v.sentResp.Load() {
+		return nil
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.sentResp {
-		v.sentResp = true
+	if !v.sentResp.Load() {
+		v.sentResp.Store(true)
 		_, err := v.Conn.Write([]byte{0x00, 0x00})
 		return err
 	}
@@ -217,9 +220,12 @@ func (v *vlessRespConn) FlushResponseHeader() error {
 }
 
 func (v *vlessRespConn) Write(p []byte) (int, error) {
+	if v.sentResp.Load() {
+		return v.Conn.Write(p)
+	}
 	v.mu.Lock()
-	if !v.sentResp {
-		v.sentResp = true
+	if !v.sentResp.Load() {
+		v.sentResp.Store(true)
 		if _, isTCP := v.Conn.(*net.TCPConn); isTCP {
 			hdr := [2]byte{0x00, 0x00}
 			bufs := net.Buffers{hdr[:], p}

@@ -116,6 +116,14 @@ func isStreamStillActive(lastActive *atomic.Int64, effIdle time.Duration) bool {
 	return time.Since(time.Unix(0, lastActive.Load())) < effIdle
 }
 
+func deadlineRefreshInterval(d time.Duration) time.Duration {
+	r := d / 4
+	if r > 10*time.Second {
+		return 10 * time.Second
+	}
+	return r
+}
+
 func copyOneWay(
 	dst net.Conn,
 	src net.Conn,
@@ -135,6 +143,8 @@ func copyOneWay(
 	// and preserves active low-rate & unidirectional streams using shared bidirectional `lastActive`!
 	if enableZeroCopy && srcIsTCP {
 		if dstTCP, ok1 := unwrapTCP(dst); ok1 {
+			var lastDL time.Time
+			var lastEffIdle time.Duration
 			for {
 				if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
 					return
@@ -152,11 +162,15 @@ func copyOneWay(
 					spliceSlice = effIdle
 				}
 				now := time.Now()
-				_ = srcTCP.SetReadDeadline(now.Add(spliceSlice))
-				_ = dstTCP.SetWriteDeadline(now.Add(effIdle + 15*time.Second))
-				if abortPeer != nil && abortPeer.Load() {
-					_ = srcTCP.SetReadDeadline(now)
-					return
+				if lastDL.IsZero() || effIdle != lastEffIdle || now.Sub(lastDL) >= deadlineRefreshInterval(spliceSlice) {
+					_ = srcTCP.SetReadDeadline(now.Add(spliceSlice))
+					_ = dstTCP.SetWriteDeadline(now.Add(effIdle + 15*time.Second))
+					lastDL = now
+					lastEffIdle = effIdle
+					if abortPeer != nil && abortPeer.Load() {
+						_ = srcTCP.SetReadDeadline(now)
+						return
+					}
 				}
 				n, err := dstTCP.ReadFrom(io.LimitReader(srcTCP, spliceChunkSize))
 				if n > 0 {
@@ -180,6 +194,7 @@ func copyOneWay(
 				if isNetTimeout(err) && time.Since(now) < effIdle+10*time.Second {
 					effIdleNow := effectiveIdle(idleTimeout, peerDone)
 					if n > 0 || isStreamStillActive(lastActive, effIdleNow) {
+						lastDL = time.Time{}
 						continue
 					}
 				}
@@ -204,20 +219,31 @@ func copyOneWay(
 	buf := *bp
 	defer bufpool.Put(bp)
 
+	var lastReadDL time.Time
+	var lastReadEffIdle time.Duration
+	var lastWriteDL time.Time
+	writeRefresh := deadlineRefreshInterval(idleTimeout)
+
 	for {
 		if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
 			return
 		}
 		effIdle := effectiveIdle(idleTimeout, peerDone)
-		_ = src.SetReadDeadline(time.Now().Add(effIdle))
-		if abortPeer != nil && abortPeer.Load() {
-			_ = src.SetReadDeadline(time.Now())
-			return
+		if lastReadDL.IsZero() || effIdle != lastReadEffIdle || time.Since(lastReadDL) >= deadlineRefreshInterval(effIdle) {
+			now := time.Now()
+			_ = src.SetReadDeadline(now.Add(effIdle))
+			lastReadDL = now
+			lastReadEffIdle = effIdle
+			if abortPeer != nil && abortPeer.Load() {
+				_ = src.SetReadDeadline(now)
+				return
+			}
 		}
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
+			now := time.Now()
 			if lastActive != nil {
-				lastActive.Store(time.Now().UnixNano())
+				lastActive.Store(now.UnixNano())
 			}
 			if user != nil {
 				if ul := user.EffectiveLimiter(); ul != nil {
@@ -233,7 +259,10 @@ func copyOneWay(
 				nodeLim.Wait(nr)
 			}
 
-			_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if lastWriteDL.IsZero() || now.Sub(lastWriteDL) >= writeRefresh {
+				_ = dst.SetWriteDeadline(now.Add(idleTimeout))
+				lastWriteDL = now
+			}
 			nw, werr := writeFull(dst, buf[:nr])
 			if nw > 0 && lastActive != nil {
 				lastActive.Store(time.Now().UnixNano())
@@ -245,6 +274,7 @@ func copyOneWay(
 		if rerr != nil {
 			if isNetTimeout(rerr) && !(user != nil && user.IsDisabled()) && !(abortPeer != nil && abortPeer.Load()) {
 				if isStreamStillActive(lastActive, effectiveIdle(idleTimeout, peerDone)) {
+					lastReadDL = time.Time{}
 					continue
 				}
 			}
